@@ -1,0 +1,12 @@
+# Private notes for Claude Code sessions
+CLAUDE.local.md
+
+# Binaries
+/tlsprobe
+/tlsprobe-*
+
+# Scan results
+/results/
+*.csv
+*.json
+!testdata/**
