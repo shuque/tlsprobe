@@ -114,6 +114,8 @@ func parseArgs(args []string, stdout, stderr io.Writer) (*options, int) {
 		return usage("-4 and -6 are mutually exclusive")
 	case *startTLS != "" && *startTLS != "smtp":
 		return usage("unsupported -starttls protocol %q (only smtp)", *startTLS)
+	case *port < 1 || *port > 65535:
+		return usage("-p must be between 1 and 65535")
 	case *conc < 1:
 		return usage("-c must be at least 1")
 	case *timeout < 1:
@@ -200,6 +202,15 @@ func probeAll(ctx context.Context, opt *options, w report.Writer) error {
 		j.done = make(chan struct{})
 	}
 
+	// Probes to one address run one after another, whatever the port or
+	// target; concurrency is across addresses only.
+	locks := make(map[netip.Addr]*sync.Mutex)
+	for _, j := range jobs {
+		if j.addr.IsValid() && locks[j.addr] == nil {
+			locks[j.addr] = new(sync.Mutex)
+		}
+	}
+
 	work := make(chan *job)
 	var wg sync.WaitGroup
 	for i := 0; i < opt.workers; i++ {
@@ -207,7 +218,10 @@ func probeAll(ctx context.Context, opt *options, w report.Writer) error {
 		go func() {
 			defer wg.Done()
 			for j := range work {
+				mu := locks[j.addr]
+				mu.Lock()
 				j.result = probeOne(ctx, opt, j.target, j.addr)
+				mu.Unlock()
 				close(j.done)
 			}
 		}()

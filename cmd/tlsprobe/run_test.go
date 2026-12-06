@@ -12,6 +12,8 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -72,6 +74,9 @@ func TestUsageErrors(t *testing.T) {
 		{"-groups", "bogus", "x"},
 		{"-c", "0", "x"},
 		{"-timeout", "0", "x"},
+		{"-p", "0", "x"},
+		{"-p", "70000", "x"},
+		{"-p", "-1", "x"},
 		{"-cafile", "/nonexistent", "x"},
 		{"-bogusflag", "x"},
 		{"-f", "/nonexistent"},
@@ -306,5 +311,33 @@ func TestPartialAddressFailure(t *testing.T) {
 	}
 	if bad["error"] == nil && badp["baseline"] == nil {
 		t.Error("::1 has no recorded error")
+	}
+}
+
+func TestSameAddressProbesAreSerial(t *testing.T) {
+	var cur, max atomic.Int32
+	var mu sync.Mutex
+	handle := func(c net.Conn) {
+		n := cur.Add(1)
+		mu.Lock()
+		if n > max.Load() {
+			max.Store(n)
+		}
+		mu.Unlock()
+		time.Sleep(20 * time.Millisecond)
+		cur.Add(-1)
+	}
+	a1 := testserver.StartRaw(t, handle)
+	a2 := testserver.StartRaw(t, handle)
+	code, out, errs := runArgs(t, "-json", "-nochain", "-c", "2", "-groups", "x25519", "-timeout", "2",
+		a1.String(), a2.String())
+	if code != 0 {
+		t.Fatalf("exit %d, stderr %q", code, errs)
+	}
+	if n := len(jsonLines(t, out)); n != 2 {
+		t.Fatalf("got %d records", n)
+	}
+	if m := max.Load(); m != 1 {
+		t.Errorf("max concurrent connections to one address = %d, want 1", m)
 	}
 }
