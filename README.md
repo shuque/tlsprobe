@@ -8,15 +8,32 @@ makes a browser-like handshake to record the negotiated parameters and the certi
 per-group result records how it was obtained (empty key share, X25519 share, or single-group
 handshake). It speaks plain TLS and SMTP STARTTLS, and writes text, JSON Lines or CSV.
 
-## Build
+## Requirements
+
+Go 1.27 or later, to build. tlsprobe uses only the standard library, so there are no other
+dependencies. Go 1.27 is needed because its `crypto/tls` offers ML-DSA signature schemes, without
+which a server would never send an ML-DSA certificate. The binary itself has no runtime
+requirements.
+
+## Build and install
+
+From a clone of the repository:
 
     go build ./cmd/tlsprobe
 
-Static Linux build:
+Or install the latest version into `$(go env GOPATH)/bin` without cloning:
+
+    go install github.com/shuque/tlsprobe/cmd/tlsprobe@latest
+
+The version can be set with `-ldflags "-X main.version=..."`.
+
+To build a static binary for another platform, set `GOOS` and `GOARCH`. For example, for 64-bit
+x86 Linux:
 
     CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o tlsprobe-linux-amd64 ./cmd/tlsprobe
 
-The version can be set with `-ldflags "-X main.version=..."`.
+With `CGO_ENABLED=0` the binary has no library dependencies, so it can be copied to and run on any
+host of that operating system and architecture.
 
 ## Usage
 
@@ -56,9 +73,86 @@ were not started, or were cut short, get no record, and a note on stderr says ho
 
 ## Examples
 
+Probe an HTTPS server, with human-readable output:
+
     tlsprobe example.com
 
+Probe a mail server's SMTP STARTTLS service, writing JSON Lines:
+
     tlsprobe -starttls smtp -p 25 -json mx.example.com
+
+Probe only a few groups, by name or codepoint, over IPv4 only:
+
+    tlsprobe -4 -groups X25519MLKEM768,SecP256r1MLKEM768,0x6399 example.com
+
+Probe a list of targets from a file, eight addresses at a time, writing CSV:
+
+    tlsprobe -f targets.txt -c 8 -csv > results.csv
+
+where `targets.txt` looks like:
+
+    # host[:port] [sni]
+    example.com
+    example.net:8443
+    192.0.2.10 www.example.com
+    [2001:db8::10]:443 www.example.com
+
+Skip the full handshake and verify against a private CA:
+
+    tlsprobe -nochain example.com
+    tlsprobe -cafile my-ca.pem internal.example.net
+
+### Sample output
+
+Text output for a server that supports X25519MLKEM768, x25519 and secp256r1. It is abridged (the
+rows for most unsupported groups are left out), and the names and addresses are illustrative:
+
+    == example.com port 443  sni=example.com  address=192.0.2.10  starttls=-
+       2026-12-06 21:54:02Z from probe-host.example.net, tlsprobe 0.1.0-dev
+    probe mode: empty-share
+      baseline empty-share: hrr group=secp256r1
+      secp256r1                 0x0017  supported      hrr group=secp256r1
+      secp384r1                 0x0018  not-supported  alert fatal handshake_failure(40)
+      x25519                    0x001D  supported      hrr group=x25519
+      MLKEM768                  0x0201  not-supported  alert fatal handshake_failure(40)
+      SecP256r1MLKEM768         0x11EB  not-supported  alert fatal handshake_failure(40)
+      X25519MLKEM768            0x11EC  supported      hrr group=X25519MLKEM768
+      SecP384r1MLKEM1024        0x11ED  not-supported  alert fatal handshake_failure(40)
+      X25519Kyber768Draft00     0x6399  not-supported  alert fatal handshake_failure(40)
+    handshake: TLS 1.3  TLS_AES_128_GCM_SHA256  group=X25519MLKEM768  hrr=false  alpn=h2
+    Sent chain:
+      ECDSA-P256 | ECDSA-SHA256 | CN=example.com | CN=Example CA | 2027-01-05
+    Verified chain:
+      ECDSA-P256 | ECDSA-SHA256 | CN=example.com | CN=Example CA | 2027-01-05
+      ECDSA-P384 | ECDSA-SHA384 | CN=Example CA | CN=Example CA | 2036-01-01
+    verify example.com: ok
+
+Each certificate line is: key, signature algorithm, subject, issuer, expiry date.
+
+## Groups
+
+By default every group in this table is probed. `-groups` takes a comma-separated list of these
+names (case-insensitive) or of codepoints, in decimal or `0x` hex. Codepoints not in the table
+are probed too, and reported as `0xNNNN`.
+
+| Group | Codepoint | Kind |
+|---|---|---|
+| secp256r1, secp384r1, secp521r1 | 23, 24, 25 | classical |
+| x25519, x448 | 29, 30 | classical |
+| ffdhe2048, ffdhe3072, ffdhe4096, ffdhe6144, ffdhe8192 | 256–260 | classical |
+| MLKEM512, MLKEM768, MLKEM1024 | 512, 513, 514 | pure ML-KEM |
+| SecP256r1MLKEM512 | 4585 | hybrid (draft) |
+| MLKEM512X25519 | 4586 | hybrid (draft) |
+| SecP256r1MLKEM768 | 4587 | hybrid |
+| X25519MLKEM768 | 4588 | hybrid (the browser default) |
+| SecP384r1MLKEM1024 | 4589 | hybrid |
+| curveSM2MLKEM768 | 4590 | hybrid (draft) |
+| MLKEM1024X448 | 4591 | hybrid (draft) |
+| X25519Kyber768Draft00 | 25497 (0x6399) | obsolete pre-standard hybrid |
+| SecP256r1Kyber768Draft00 | 25498 (0x639A) | obsolete pre-standard hybrid |
+
+The codepoints are from the IANA TLS Supported Groups registry. The table lives in
+`groups/groups.go`.
 
 ## Reading the results
 
@@ -72,9 +166,9 @@ isn't `ok`):
 - `no-supported-group`: both baselines were refused with `handshake_failure` or
   `insufficient_security`, so the server accepts none of the probe set (nor x25519). The
   per-group probes were skipped.
-- `unprobeable`: no baseline got a well-formed TLS answer (for example a reset, a timeout, a
-  non-TLS reply, or a TLS 1.0/1.1 ServerHello). Both raw observations are recorded, and the
-  per-group probes were skipped.
+- `unprobeable`: baseline 1 didn't settle the mode, and baseline 2 got no well-formed TLS answer
+  (for example a reset, a timeout, a non-TLS reply, or a TLS 1.0/1.1 ServerHello). Both raw
+  observations are recorded, and the per-group probes were skipped.
 
 A record whose name could not be resolved has no `probe` part; its top-level `error` says why.
 
@@ -122,6 +216,27 @@ otherwise the chain as the server sent it, which usually lacks the root. JSON ha
 `sent_chain` and `verified_chain`, and `verify_name` is the name the chain was checked against.
 Dial and STARTTLS failures read `dial: ...` in both engines; a STARTTLS failure quotes the
 server's last reply line.
+
+## Testing
+
+    go test ./...
+    go vet ./...
+
+Add `-race` to `go test` to run with the race detector, and `-v` to list each test.
+
+The tests need no network access: every test server runs on the loopback interface, and no test
+contacts a real host. They cover the ClientHello encoder byte for byte, the reply parser against
+captured fixtures, and both engines against in-process Go TLS servers set up to accept only
+chosen groups, including a TLS 1.2-only server, a fake SMTP server with STARTTLS, and an ML-DSA
+certificate from a test CA. The command's own tests run the whole tool end to end.
+
+One test also runs against `openssl s_server`. It uses the first `openssl` on `PATH`, and is
+skipped unless that is OpenSSL 3.5 or later (LibreSSL, as shipped with macOS, is skipped).
+
+The reply parser's fixtures in `probe/testdata/` are captured from local Go servers. To
+regenerate them after changing the capture code:
+
+    go test ./probe/ -run TestCapture -update
 
 ## Vantage point
 
