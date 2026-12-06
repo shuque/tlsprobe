@@ -92,7 +92,7 @@ func parseArgs(args []string, stdout, stderr io.Writer) (*options, int) {
 		startTLS = fs.String("starttls", "", "use STARTTLS with `proto` (only smtp)")
 		only4    = fs.Bool("4", false, "use IPv4 addresses only")
 		only6    = fs.Bool("6", false, "use IPv6 addresses only")
-		glist    = fs.String("groups", "", "comma-separated `list` of groups to probe (default: the whole table)")
+		glist    = fs.String("groups", "", "comma-separated `list` of groups to probe: names, codepoints, or pq, hybrid, classical (default: the whole table)")
 		noChain  = fs.Bool("nochain", false, "skip the full handshake and chain description")
 		cafile   = fs.String("cafile", "", "PEM `file` of CA certificates to verify against (default: system roots)")
 		asJSON   = fs.Bool("json", false, "write JSON Lines")

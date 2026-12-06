@@ -14,8 +14,9 @@ import (
 
 // Observation is one baseline probe: how it was made and what came back.
 type Observation struct {
-	Method Method `json:"method"`
-	Reply  string `json:"reply"` // Reply.Summary(), or "dial: ..." when no connection was made
+	Method Method   `json:"method"`
+	Reply  string   `json:"reply"`           // Reply.Summary(), or "dial: ..." when no connection was made
+	Added  []string `json:"added,omitempty"` // anchor groups offered besides the probe set
 }
 
 // Status is the verdict on an address as a whole.
@@ -40,7 +41,7 @@ type Config struct {
 	Dial   func(ctx context.Context) (net.Conn, error) // fresh connection per probe
 	SNI    string
 	ALPN   []string
-	Groups []groups.Group // probe set; also the baseline offer
+	Groups []groups.Group // probe set; the baselines offer it plus the anchor groups
 	Rand   io.Reader      // nil -> crypto/rand
 
 	forceMode Method // tests only: skip the baseline and use this mode
@@ -95,50 +96,62 @@ func Run(ctx context.Context, cfg Config) Result {
 	return res
 }
 
+// anchorIDs are the classical groups the baselines offer besides the probe
+// set, so that a probe set the server shares nothing with (say, only PQ
+// groups against a classical server) still gets an answer that settles the
+// mode. In order: x25519 (which baseline 2 needs for its share), secp256r1,
+// secp384r1. They are not probed or reported per group.
+var anchorIDs = []uint16{idX25519, 23, 24}
+
 // selectMode runs the baseline probes and decides the address's status
-// and mode:
+// and mode. Both baselines offer the probe set plus any anchor groups it
+// lacks:
 //
-//   - Baseline 1 offers the whole probe set with an empty key_share. An
-//     HRR, or a TLS 1.2 ServerHello without the downgrade sentinel, selects
-//     empty-share mode. Anything else, including a handshake_failure or
+//   - Baseline 1 sends an empty key_share. An HRR, or a TLS 1.2
+//     ServerHello without the downgrade sentinel, selects empty-share
+//     mode. Anything else, including a handshake_failure or
 //     insufficient_security refusal and a TLS 1.2 ServerHello with the
 //     sentinel, goes on to baseline 2.
-//   - Baseline 2 adds x25519 if absent and sends a real X25519 share.
+//   - Baseline 2 makes the same offer with a real X25519 share.
 //   - After a TLS 1.2-with-sentinel baseline 1: a TLS 1.3 answer (HRR or
 //     ServerHello) selects x25519-share mode; anything else keeps
 //     empty-share mode, on the strength of baseline 1's TLS 1.2 answer.
 //   - After a refusal in baseline 1: a refusal in baseline 2 too means no
-//     supported group; any other well-formed answer selects x25519-share
-//     mode; anything else is unprobeable.
+//     supported group, neither in the probe set nor among the anchors; any
+//     other well-formed answer selects x25519-share mode; anything else is
+//     unprobeable.
 //   - After any other baseline 1: a well-formed baseline 2 (HRR,
 //     ServerHello, refusal) selects x25519-share mode; anything else is
 //     unprobeable.
 //
 // It returns ok=false if ctx was cancelled before the decision was made.
 func selectMode(ctx context.Context, cfg Config, rnd io.Reader, share []KeyShare) (res Result, ok bool) {
-	ids := make([]uint16, len(cfg.Groups))
-	for i, g := range cfg.Groups {
-		ids[i] = g.ID
+	ids := make([]uint16, 0, len(cfg.Groups)+len(anchorIDs))
+	for _, g := range cfg.Groups {
+		ids = append(ids, g.ID)
+	}
+	var added []string
+	for _, id := range anchorIDs {
+		if !containsID(ids, id) {
+			ids = append(ids, id)
+			added = append(added, groups.Name(id))
+		}
 	}
 	r1, o1 := rawProbe(ctx, cfg, rnd, ids, nil)
 	if ctx.Err() != nil {
 		return Result{}, false
 	}
-	res.Baseline = append(res.Baseline, Observation{MethodEmptyShare, o1})
+	res.Baseline = append(res.Baseline, Observation{MethodEmptyShare, o1, added})
 	if r1.Kind == ReplyHRR || (r1.isTLS12() && !r1.Downgrade) {
 		res.Status, res.Mode = StatusOK, MethodEmptyShare
 		return res, true
 	}
 
-	ids2 := ids
-	if !containsID(ids, idX25519) {
-		ids2 = append(append([]uint16(nil), ids...), idX25519)
-	}
-	r2, o2 := rawProbe(ctx, cfg, rnd, ids2, share)
+	r2, o2 := rawProbe(ctx, cfg, rnd, ids, share)
 	if ctx.Err() != nil {
 		return Result{}, false
 	}
-	res.Baseline = append(res.Baseline, Observation{MethodX25519Share, o2})
+	res.Baseline = append(res.Baseline, Observation{MethodX25519Share, o2, added})
 	switch {
 	case r1.isTLS12(): // with the downgrade sentinel
 		res.Status, res.Mode = StatusOK, MethodEmptyShare

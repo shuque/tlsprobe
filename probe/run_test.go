@@ -93,10 +93,11 @@ func TestRunTLS12OnlyServer(t *testing.T) {
 }
 
 func TestRunNoCommonGroup(t *testing.T) {
-	// Both baselines are refused (the x25519 added to baseline 2 is not
-	// supported either): no supported group, per-group probes skipped.
+	// The server supports neither the probe set nor any anchor group, so
+	// both baselines are refused: no supported group, per-group probes
+	// skipped.
 	addr := testserver.StartTLS(t, serverCfg(t, func(c *tls.Config) {
-		c.CurvePreferences = []tls.CurveID{tls.CurveP256}
+		c.CurvePreferences = []tls.CurveID{tls.CurveP521}
 		c.MinVersion = tls.VersionTLS13
 	}))
 	gs := []groups.Group{grp(t, 512), grp(t, 513)}
@@ -111,21 +112,61 @@ func TestRunNoCommonGroup(t *testing.T) {
 	}
 }
 
-func TestRunRefusalThenX25519Answer(t *testing.T) {
-	// Baseline 1 is refused, but baseline 2's added x25519 is accepted, so
-	// the refusal is not taken as proof of no supported group. The groups
-	// are probed in x25519-share mode and come out inconclusive.
+func TestRunPQOnlyProbeSetAgainstClassicalServer(t *testing.T) {
+	// A probe set the server shares nothing with still settles empty-share
+	// mode, through the anchor groups the baseline adds, so the PQ groups
+	// come out conclusively not-supported rather than inconclusive. The
+	// anchors are recorded in the baseline but not probed or reported.
+	for _, curve := range []tls.CurveID{tls.X25519, tls.CurveP256, tls.CurveP384} {
+		t.Run(curve.String(), func(t *testing.T) {
+			addr := testserver.StartTLS(t, serverCfg(t, func(c *tls.Config) {
+				c.CurvePreferences = []tls.CurveID{curve}
+				c.MinVersion = tls.VersionTLS13
+			}))
+			gs, err := groups.Parse("pq")
+			if err != nil {
+				t.Fatal(err)
+			}
+			r := Run(context.Background(), Config{Dial: dialTo(addr), SNI: "example.com", Groups: gs})
+			if r.Status != StatusOK || r.Mode != MethodEmptyShare || len(r.Baseline) != 1 {
+				t.Fatalf("status=%s mode=%s baseline=%v", r.Status, r.Mode, r.Baseline)
+			}
+			if b := r.Baseline[0]; !strings.Contains(b.Reply, "group="+groups.Name(uint16(curve))) ||
+				strings.Join(b.Added, ",") != "x25519,secp256r1,secp384r1" {
+				t.Errorf("baseline %+v", b)
+			}
+			if len(r.Groups) != len(gs) {
+				t.Errorf("%d group results, want %d", len(r.Groups), len(gs))
+			}
+			for i, g := range r.Groups {
+				if g.Group.ID != gs[i].ID || g.Method != MethodEmptyShare || g.Outcome != NotSupported {
+					t.Errorf("%s: method=%s outcome=%s (%s)", g.Group.Name, g.Method, g.Outcome, g.Detail)
+				}
+			}
+		})
+	}
+}
+
+func TestRunBaselineAddsOnlyMissingAnchors(t *testing.T) {
 	addr := testserver.StartTLS(t, serverCfg(t, func(c *tls.Config) {
-		c.CurvePreferences = []tls.CurveID{tls.X25519}
+		c.CurvePreferences = []tls.CurveID{tls.CurveP256}
 		c.MinVersion = tls.VersionTLS13
 	}))
-	gs := []groups.Group{grp(t, 512), grp(t, 513)}
+	gs := []groups.Group{grp(t, 4588), grp(t, 23)}
 	r := Run(context.Background(), Config{Dial: dialTo(addr), SNI: "example.com", Groups: gs})
-	if r.Status != StatusOK || r.Mode != MethodX25519Share || len(r.Baseline) != 2 {
+	if r.Status != StatusOK || r.Mode != MethodEmptyShare {
 		t.Fatalf("status=%s mode=%s baseline=%v", r.Status, r.Mode, r.Baseline)
 	}
-	want(t, r, "MLKEM512", MethodX25519Share, Inconclusive)
-	want(t, r, "MLKEM768", MethodX25519Share, Inconclusive)
+	if got := strings.Join(r.Baseline[0].Added, ","); got != "x25519,secp384r1" {
+		t.Errorf("added %q", got)
+	}
+	want(t, r, "secp256r1", MethodEmptyShare, Supported)
+	want(t, r, "X25519MLKEM768", MethodEmptyShare, NotSupported)
+
+	r = Run(context.Background(), Config{Dial: dialTo(addr), SNI: "example.com", Groups: groups.All()})
+	if r.Baseline[0].Added != nil {
+		t.Errorf("whole table: added %v", r.Baseline[0].Added)
+	}
 }
 
 // emptyShareSplitter runs a server that answers a hello with an empty

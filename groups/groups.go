@@ -107,8 +107,19 @@ func Name(id uint16) string {
 	return fmt.Sprintf("0x%04X", id)
 }
 
-// Parse parses a comma-separated list of group names (case-insensitive) and
-// numbers (decimal or 0x hex). Duplicates are dropped, keeping the first.
+// Shorthands name sets of table groups that Parse accepts as list items.
+var shorthands = map[string]func(Group) bool{
+	"pq":        func(g Group) bool { return g.Kind == PurePQ || g.Kind == Hybrid || g.Kind == Obsolete },
+	"hybrid":    func(g Group) bool { return g.Kind == Hybrid },
+	"classical": func(g Group) bool { return g.Kind == Classical },
+}
+
+// Parse parses a comma-separated list of group names (case-insensitive),
+// numbers (decimal or 0x hex) and shorthands (case-insensitive): "pq" is
+// every group that isn't classical (pure ML-KEM, hybrid and obsolete),
+// "hybrid" is the hybrids that aren't obsolete, and "classical" is the
+// classical groups, each in table order. Duplicates are dropped, keeping
+// the first.
 func Parse(list string) ([]Group, error) {
 	var out []Group
 	seen := make(map[uint16]bool)
@@ -120,15 +131,26 @@ func Parse(list string) ([]Group, error) {
 			}
 			return nil, fmt.Errorf("empty item in group list %q", list)
 		}
-		g, err := parseItem(item)
-		if err != nil {
-			return nil, err
+		var items []Group
+		if in, ok := shorthands[strings.ToLower(item)]; ok {
+			for _, g := range table {
+				if in(g) {
+					items = append(items, g)
+				}
+			}
+		} else {
+			g, err := parseItem(item)
+			if err != nil {
+				return nil, err
+			}
+			items = []Group{g}
 		}
-		if seen[g.ID] {
-			continue
+		for _, g := range items {
+			if !seen[g.ID] {
+				seen[g.ID] = true
+				out = append(out, g)
+			}
 		}
-		seen[g.ID] = true
-		out = append(out, g)
 	}
 	return out, nil
 }

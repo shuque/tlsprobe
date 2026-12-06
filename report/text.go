@@ -85,7 +85,11 @@ func (t *textWriter) writeProbe(b *strings.Builder, pr *probe.Result) {
 		fmt.Fprintf(b, "probe mode: %s\n", esc(string(pr.Mode)))
 	}
 	for _, o := range pr.Baseline {
-		fmt.Fprintf(b, "  baseline %s: %s\n", esc(string(o.Method)), esc(o.Reply))
+		fmt.Fprintf(b, "  baseline %s: %s", esc(string(o.Method)), esc(o.Reply))
+		if len(o.Added) > 0 {
+			fmt.Fprintf(b, "  (anchors added: %s)", strings.Join(o.Added, ","))
+		}
+		b.WriteString("\n")
 	}
 	if len(pr.Groups) == 0 {
 		return

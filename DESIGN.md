@@ -59,20 +59,29 @@ completed, so no KEM needs to be implemented, and any codepoint can be probed.
   - Caveat: many servers prefer a group the client already sent a key share for over their own
     order. The order seen with an empty `key_share` can therefore differ from what a browser gets,
     which is why engine 2 also runs.
-- **Mode selection:** per address, a baseline offers the whole probe set with an empty `key_share`.
+- **Mode selection:** per address, a baseline offers the whole probe set with an empty `key_share`,
+  together with the anchor groups x25519, secp256r1 and secp384r1, whichever the probe set lacks.
   An HRR, or a TLS 1.2 ServerHello without the downgrade sentinel, means empty-share mode works.
   Anything else, including a `handshake_failure` or `insufficient_security` alert and a TLS 1.2
-  ServerHello with the sentinel, triggers a second baseline with a real X25519 share (x25519 added
-  to the offer). Then:
+  ServerHello with the sentinel, triggers a second baseline: the same offer with a real X25519
+  share. Then:
   - after a TLS 1.2-with-sentinel first baseline, a TLS 1.3 answer selects X25519-share mode, and
     anything else keeps empty-share mode on the strength of the first answer
   - if both baselines are refused (`handshake_failure` or `insufficient_security`), the address
-    supports none of the groups, and the per-group probes are skipped
+    supports none of the groups or anchors, and the per-group probes are skipped
   - otherwise a well-formed answer (HRR, ServerHello, refusal) selects X25519-share mode, and
     anything else (including a TLS 1.0/1.1 ServerHello) makes the address unprobeable.
 
   A refusal of an empty `key_share` alone is not proof: some servers refuse an empty share but
   negotiate normally with a real one. Engine 2 runs in every case.
+
+  The anchors are there for restricted probe sets. Without them, a PQ-only set (`-groups pq`)
+  against a classical-only server would have its first baseline refused and fall into
+  X25519-share mode, where groups Go doesn't implement can only be inconclusive. With them, the
+  server answers the first baseline with an HRR for an anchor, empty-share mode is chosen, and
+  each PQ group gets a conclusive result. The anchors are offered only in the baselines: they are
+  not probed or reported per group, and each baseline records which ones it added, so a baseline
+  reply naming an anchor isn't mistaken for support of a requested group.
 - **Robustness:**
   - Some servers or middleboxes may mishandle an empty `key_share`. If so, fall back to sending a
     real X25519 share (generated with `crypto/ecdh`) alongside the groups under test.
@@ -135,7 +144,8 @@ tlsprobe [options] host[:port] ...
   -sni name        server name, if different from the host
   -starttls proto  smtp first; then imap, pop3, xmpp
   -4 / -6          address family; default: probe each address the name resolves to
-  -groups list     groups to probe (names or numbers); default: the table above
+  -groups list     groups to probe (names, numbers, or the shorthands pq, hybrid,
+                   classical); default: the table above
   -noenum          skip the preference-order probe
   -nochain         skip the full handshake
   -cafile file     trust anchors for chain verification

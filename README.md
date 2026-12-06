@@ -50,7 +50,7 @@ At least one target is required, from the arguments, `-f`, or both.
 | `-sni name` | | server name to send, for targets without an explicit one |
 | `-starttls proto` | | use STARTTLS; only `smtp` is supported |
 | `-4`, `-6` | | use only IPv4 or only IPv6 addresses (not both) |
-| `-groups list` | the whole table | comma-separated group names or numbers to probe |
+| `-groups list` | the whole table | groups to probe: comma-separated names, codepoints or shorthands (see [Groups](#groups)) |
 | `-nochain` | | skip the full handshake and chain description |
 | `-cafile file` | system roots | PEM file of CA certificates to verify against |
 | `-json`, `-csv` | text | write JSON Lines or CSV (not both) |
@@ -84,6 +84,12 @@ Probe a mail server's SMTP STARTTLS service, writing JSON Lines:
 Probe only a few groups, by name or codepoint, over IPv4 only:
 
     tlsprobe -4 -groups X25519MLKEM768,SecP256r1MLKEM768,0x6399 example.com
+
+Probe only the post-quantum groups (pure ML-KEM, hybrid and obsolete), or only the hybrids plus
+pure ML-KEM-768:
+
+    tlsprobe -groups pq example.com
+    tlsprobe -groups hybrid,MLKEM768 example.com
 
 Probe a list of targets from a file, eight addresses at a time, writing CSV:
 
@@ -133,7 +139,17 @@ Each certificate line is: key, signature algorithm, subject, issuer, expiry date
 
 By default every group in this table is probed. `-groups` takes a comma-separated list of these
 names (case-insensitive) or of codepoints, in decimal or `0x` hex. Codepoints not in the table
-are probed too, and reported as `0xNNNN`.
+are probed too, and reported as `0xNNNN`. The list may also use these shorthands
+(case-insensitive), alone or mixed with names and codepoints:
+
+| Shorthand | Groups |
+|---|---|
+| `pq` | every group that isn't classical: pure ML-KEM, hybrid and obsolete (12 groups) |
+| `hybrid` | the hybrids, not counting the obsolete Kyber drafts (4585–4591) |
+| `classical` | the classical groups (10 groups) |
+
+A shorthand expands to its groups in table order. A group named twice is probed once, in its
+first position.
 
 | Group | Codepoint | Kind |
 |---|---|---|
@@ -154,6 +170,11 @@ are probed too, and reported as `0xNNNN`.
 The codepoints are from the IANA TLS Supported Groups registry. The table lives in
 `groups/groups.go`.
 
+Only the listed groups are probed and reported, but the baselines that choose the probe mode
+(see [Reading the results](#reading-the-results)) also offer the anchor groups x25519, secp256r1
+and secp384r1, whichever the list lacks. A server that supports none of the listed groups still
+answers the baseline, so the listed groups get conclusive results instead of inconclusive ones.
+
 ## Reading the results
 
 Each record is one (target, address) pair. Engine 1 (the group prober) gives the `probe` part;
@@ -164,8 +185,8 @@ isn't `ok`):
 
 - `ok`: a baseline chose a mode, and every group was probed.
 - `no-supported-group`: both baselines were refused with `handshake_failure` or
-  `insufficient_security`, so the server accepts none of the probe set (nor x25519). The
-  per-group probes were skipped.
+  `insufficient_security`, so the server accepts none of the probe set, nor any of the anchor
+  groups. The per-group probes were skipped.
 - `unprobeable`: baseline 1 didn't settle the mode, and baseline 2 got no well-formed TLS answer
   (for example a reset, a timeout, a non-TLS reply, or a TLS 1.0/1.1 ServerHello). Both raw
   observations are recorded, and the per-group probes were skipped.
@@ -183,14 +204,18 @@ says how each group's result was obtained:
 - `single-group-handshake`: a full `crypto/tls` handshake offering only the group. Used in
   x25519-share mode for groups Go implements, and conclusive.
 
-Mode selection: baseline 1 offers the whole probe set with an empty `key_share`. An HRR, or a TLS
+Mode selection: both baselines offer the whole probe set, plus whichever of the anchor groups
+x25519, secp256r1 and secp384r1 it lacks. Baseline 1 sends an empty `key_share`. An HRR, or a TLS
 1.2 ServerHello without the downgrade sentinel, selects empty-share mode. Anything else (including
-a refusal, and TLS 1.2 with the sentinel) leads to baseline 2, which adds x25519 and sends a real
-X25519 share. If baseline 1 was TLS 1.2 with the sentinel, a TLS 1.3 answer to baseline 2 selects
-x25519-share mode and anything else keeps empty-share mode. If both baselines were refused, the
-address has no supported group. Otherwise a well-formed baseline 2 (HRR, ServerHello, refusal)
-selects x25519-share mode, and anything else makes the address unprobeable. Both baselines' raw
-replies are kept in `probe.baseline`.
+a refusal, and TLS 1.2 with the sentinel) leads to baseline 2, which sends a real X25519 share. If
+baseline 1 was TLS 1.2 with the sentinel, a TLS 1.3 answer to baseline 2 selects x25519-share mode
+and anything else keeps empty-share mode. If both baselines were refused, the address has no
+supported group. Otherwise a well-formed baseline 2 (HRR, ServerHello, refusal) selects
+x25519-share mode, and anything else makes the address unprobeable. The baselines' raw replies are
+kept in `probe.baseline`, each with `added`, the anchor groups it offered besides the probe set
+(the text output shows them as `anchors added: ...`). A baseline reply may therefore name an
+anchor group that isn't in the per-group results: it says only that the server answered, not that
+it supports a listed group.
 
 **Outcome** of a group (`outcome`, and the CSV group columns):
 

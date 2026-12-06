@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/shuque/tlsprobe/dial"
+	"github.com/shuque/tlsprobe/groups"
 	"github.com/shuque/tlsprobe/internal/testserver"
 )
 
@@ -221,6 +222,49 @@ func TestEndToEndCSVFile(t *testing.T) {
 	}
 	if rows[1][col] != strconv.Itoa(int(a1.Port())) || rows[2][col] != strconv.Itoa(int(a2.Port())) {
 		t.Errorf("rows out of order: %v %v", rows[1], rows[2])
+	}
+}
+
+func TestPQShorthandAgainstClassicalServer(t *testing.T) {
+	// -groups pq against a server with only x25519: the anchor groups let
+	// the baseline settle empty-share mode, every PQ group is conclusively
+	// not-supported, and the anchors get no CSV columns.
+	ca := testserver.NewCA(t)
+	addr := testserver.StartTLS(t, &tls.Config{
+		Certificates:     []tls.Certificate{ca.Leaf(t, "ecdsa-p256", "127.0.0.1")},
+		CurvePreferences: []tls.CurveID{tls.X25519},
+	})
+	code, out, errs := runArgs(t, "-csv", "-nochain", "-groups", "pq", "-timeout", "3", addr.String())
+	if code != 0 {
+		t.Fatalf("exit %d, stderr %q", code, errs)
+	}
+	rows, err := csv.NewReader(strings.NewReader(out)).ReadAll()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 2 {
+		t.Fatalf("got %d rows: %s", len(rows), out)
+	}
+	pq, _ := groups.Parse("pq")
+	cols := map[string]int{}
+	for i, h := range rows[0] {
+		cols[h] = i
+	}
+	for _, name := range []string{"x25519", "secp256r1", "secp384r1"} {
+		if _, ok := cols[name]; ok {
+			t.Errorf("anchor %s has a column: %v", name, rows[0])
+		}
+	}
+	if m := rows[1][cols["mode"]]; m != "empty-share" {
+		t.Errorf("mode = %q", m)
+	}
+	for _, g := range pq {
+		i, ok := cols[g.Name]
+		if !ok {
+			t.Errorf("no column for %s", g.Name)
+		} else if rows[1][i] != "not-supported" {
+			t.Errorf("%s = %q", g.Name, rows[1][i])
+		}
 	}
 }
 

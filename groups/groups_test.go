@@ -124,7 +124,30 @@ func TestParse(t *testing.T) {
 		t.Errorf("got %v, want %v", ids(gs), want)
 	}
 
-	for _, bad := range []string{"", "nosuchgroup", "70000"} {
+	for _, tc := range []struct {
+		list string
+		want []uint16
+	}{
+		{"pq", []uint16{512, 513, 514, 4585, 4586, 4587, 4588, 4589, 4590, 4591, 0x6399, 0x639A}},
+		{"Hybrid", []uint16{4585, 4586, 4587, 4588, 4589, 4590, 4591}},
+		{"CLASSICAL", []uint16{23, 24, 25, 29, 30, 256, 257, 258, 259, 260}},
+		{"MLKEM768,hybrid,X25519MLKEM768", []uint16{513, 4585, 4586, 4587, 4588, 4589, 4590, 4591}},
+		{"hybrid,pq", []uint16{4585, 4586, 4587, 4588, 4589, 4590, 4591, 512, 513, 514, 0x6399, 0x639A}},
+	} {
+		gs, err := Parse(tc.list)
+		if err != nil {
+			t.Fatalf("Parse(%q): %v", tc.list, err)
+		}
+		if !reflect.DeepEqual(ids(gs), tc.want) {
+			t.Errorf("Parse(%q) = %v, want %v", tc.list, ids(gs), tc.want)
+		}
+	}
+	gs, err = Parse("pq,classical")
+	if err != nil || len(gs) != len(All()) {
+		t.Errorf("pq,classical: %d groups (%v), want the whole table (%d)", len(gs), err, len(All()))
+	}
+
+	for _, bad := range []string{"", "nosuchgroup", "70000", "pq,"} {
 		_, err := Parse(bad)
 		if err == nil {
 			t.Errorf("Parse(%q): no error", bad)

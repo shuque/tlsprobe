@@ -379,6 +379,32 @@ func TestTextNonOKStatus(t *testing.T) {
 	}
 }
 
+func TestBaselineAnchors(t *testing.T) {
+	r := fixture(t)
+	r.Probe.Baseline[0].Added = []string{"secp256r1", "secp384r1"}
+	var buf bytes.Buffer
+	if err := NewText(&buf).Write(r); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(buf.String(), "baseline empty-share: HelloRetryRequest group=29  (anchors added: secp256r1,secp384r1)\n") {
+		t.Errorf("anchors not shown:\n%s", buf.String())
+	}
+	buf.Reset()
+	if err := NewJSONL(&buf).Write(r); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(buf.String(), `"added":["secp256r1","secp384r1"]`) {
+		t.Errorf("anchors not in JSON: %s", buf.String())
+	}
+	buf.Reset()
+	if err := NewJSONL(&buf).Write(fixture(t)); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(buf.String(), `"added"`) {
+		t.Errorf("empty added not omitted: %s", buf.String())
+	}
+}
+
 func TestTextErrorOnly(t *testing.T) {
 	var buf bytes.Buffer
 	w := NewText(&buf)
