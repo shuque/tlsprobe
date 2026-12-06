@@ -10,3 +10,7 @@ CLAUDE.local.md
 *.csv
 *.json
 !testdata/**
+
+# Brainstorming specs and implementation plans: kept on local disk, not committed
+.superpowers/
+docs/superpowers/
