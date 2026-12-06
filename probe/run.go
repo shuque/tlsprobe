@@ -169,12 +169,76 @@ func handshakeProbe(ctx context.Context, cfg Config, g groups.Group) (Outcome, s
 		return Error, "dial: " + err.Error()
 	}
 	defer conn.Close()
-	tc := tls.Client(conn, &tls.Config{
+	rec := &alertRecorder{Conn: conn}
+	tc := tls.Client(rec, &tls.Config{
 		CurvePreferences:   []tls.CurveID{tls.CurveID(g.ID)},
 		InsecureSkipVerify: true,
 		ServerName:         cfg.SNI,
 		NextProtos:         cfg.ALPN,
 	})
 	err = tc.HandshakeContext(ctx)
+	if err != nil && rec.seen {
+		// crypto/tls hides a received alert's number behind an unexported
+		// type; attach the wire value as a tls.AlertError. %.0w adds the
+		// error to the chain without changing the message.
+		err = fmt.Errorf("%w%.0w", err, tls.AlertError(rec.desc))
+		o, d := ClassifyHandshake(g, tc.ConnectionState(), err)
+		return o, d + "; " + Reply{Kind: ReplyAlert, AlertLevel: rec.level, AlertDesc: rec.desc}.Summary()
+	}
 	return ClassifyHandshake(g, tc.ConnectionState(), err)
+}
+
+// alertRecorder passes a connection's bytes through unchanged while
+// parsing the server-to-client stream as TLS records. It notes the first
+// plaintext alert (before any ChangeSpec or application data record).
+type alertRecorder struct {
+	net.Conn
+	seen         bool
+	level, desc  uint8
+	done         bool
+	hdr          [5]byte
+	hdrN         int
+	skip         int // body bytes left in the current record
+	alertBody    []byte
+	collectAlert bool
+}
+
+func (a *alertRecorder) Read(p []byte) (int, error) {
+	n, err := a.Conn.Read(p)
+	a.feed(p[:n])
+	return n, err
+}
+
+func (a *alertRecorder) feed(b []byte) {
+	for len(b) > 0 && !a.done {
+		if a.skip > 0 {
+			k := min(a.skip, len(b))
+			if a.collectAlert {
+				a.alertBody = append(a.alertBody, b[:k]...)
+			}
+			a.skip -= k
+			b = b[k:]
+			if a.skip == 0 && a.collectAlert {
+				a.level, a.desc, a.seen, a.done = a.alertBody[0], a.alertBody[1], true, true
+			}
+			continue
+		}
+		k := min(5-a.hdrN, len(b))
+		copy(a.hdr[a.hdrN:], b[:k])
+		a.hdrN += k
+		b = b[k:]
+		if a.hdrN < 5 {
+			continue
+		}
+		a.hdrN = 0
+		typ, length := a.hdr[0], int(a.hdr[3])<<8|int(a.hdr[4])
+		switch {
+		case a.hdr[1] != 3 || (typ != 21 && typ != 22):
+			a.done = true // ChangeCipherSpec, application data, or not TLS
+		case typ == 21 && length == 2:
+			a.collectAlert, a.skip = true, 2
+		default:
+			a.skip = length
+		}
+	}
 }

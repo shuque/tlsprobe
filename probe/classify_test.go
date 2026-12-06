@@ -3,7 +3,9 @@ package probe
 import (
 	"crypto/tls"
 	"errors"
+	"fmt"
 	"io"
+	"net"
 	"strings"
 	"testing"
 
@@ -72,19 +74,70 @@ func TestClassifyHandshake(t *testing.T) {
 	if o, d := ClassifyHandshake(g, tls.ConnectionState{Version: tls.VersionTLS13, CurveID: tls.X25519}, nil); o != Error {
 		t.Errorf("mismatch = %s (%s)", o, d)
 	}
-	if o, d := ClassifyHandshake(g, tls.ConnectionState{}, tls.AlertError(40)); o != NotSupported {
+	remote := func(text string, desc uint8) error {
+		return fmt.Errorf("%w%.0w", &net.OpError{Op: "remote error", Err: errors.New(text)}, tls.AlertError(desc))
+	}
+	if o, d := ClassifyHandshake(g, tls.ConnectionState{}, remote("tls: handshake failure", 40)); o != NotSupported {
 		t.Errorf("alert 40 = %s (%s)", o, d)
 	}
-	if o, d := ClassifyHandshake(g, tls.ConnectionState{}, tls.AlertError(71)); o != NotSupported {
+	if o, d := ClassifyHandshake(g, tls.ConnectionState{}, remote("tls: insufficient security", 71)); o != NotSupported {
 		t.Errorf("alert 71 = %s (%s)", o, d)
 	}
-	if o, d := ClassifyHandshake(g, tls.ConnectionState{}, tls.AlertError(47)); o != Error {
+	if o, d := ClassifyHandshake(g, tls.ConnectionState{}, remote("tls: illegal parameter", 47)); o != Error {
 		t.Errorf("alert 47 = %s (%s)", o, d)
+	}
+	bare := &net.OpError{Op: "remote error", Err: errors.New("tls: handshake failure")}
+	if o, d := ClassifyHandshake(g, tls.ConnectionState{}, bare); o != Error {
+		t.Errorf("bare remote error = %s (%s)", o, d)
 	}
 	if o, d := ClassifyHandshake(g, tls.ConnectionState{}, io.EOF); o != Error || d != "EOF" {
 		t.Errorf("EOF = %s (%s)", o, d)
 	}
 	if o, _ := ClassifyHandshake(g, tls.ConnectionState{}, errors.New("x")); o != Error {
 		t.Errorf("generic error = %s", o)
+	}
+}
+
+func TestAlertRecorder(t *testing.T) {
+	alert := []byte{21, 3, 3, 0, 2, 2, 40}
+	hs := []byte{22, 3, 3, 0, 3, 1, 2, 3}
+	ccs := []byte{20, 3, 3, 0, 1, 1}
+	cat := func(parts ...[]byte) []byte {
+		var out []byte
+		for _, p := range parts {
+			out = append(out, p...)
+		}
+		return out
+	}
+	tests := []struct {
+		name  string
+		in    []byte
+		chunk int
+		seen  bool
+	}{
+		{"alert", alert, 100, true},
+		{"split 1-byte", alert, 1, true},
+		{"handshake then alert", cat(hs, alert), 3, true},
+		{"ccs then alert", cat(ccs, alert), 100, false},
+		{"appdata then alert", cat([]byte{23, 3, 3, 0, 1, 9}, alert), 100, false},
+		{"garbage", []byte("HTTP/1.1 400 Bad Request\r\n\r\n"), 5, false},
+		{"short garbage", []byte{0xff}, 1, false},
+		{"long alert record", []byte{21, 3, 3, 0, 3, 2, 40, 0}, 100, false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			a := &alertRecorder{}
+			for in := tc.in; len(in) > 0; {
+				k := min(tc.chunk, len(in))
+				a.feed(in[:k])
+				in = in[k:]
+			}
+			if a.seen != tc.seen {
+				t.Fatalf("seen = %v, want %v", a.seen, tc.seen)
+			}
+			if tc.seen && (a.level != 2 || a.desc != 40) {
+				t.Errorf("level=%d desc=%d", a.level, a.desc)
+			}
+		})
 	}
 }

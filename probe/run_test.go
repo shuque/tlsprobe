@@ -119,6 +119,21 @@ func TestRunForcedX25519Mode(t *testing.T) {
 	want(t, r, "MLKEM512", MethodX25519Share, Inconclusive)
 }
 
+func TestRunForcedX25519ModeRefusal(t *testing.T) {
+	addr := testserver.StartTLS(t, serverCfg(t, func(c *tls.Config) {
+		c.CurvePreferences = []tls.CurveID{tls.X25519}
+		c.MinVersion = tls.VersionTLS13
+	}))
+	gs := []groups.Group{grp(t, 4588), grp(t, 24), grp(t, 29)}
+	r := Run(context.Background(), Config{Dial: dialTo(addr), SNI: "example.com", Groups: gs, forceMode: MethodX25519Share})
+	want(t, r, "X25519MLKEM768", MethodHandshake, NotSupported)
+	want(t, r, "secp384r1", MethodHandshake, NotSupported)
+	want(t, r, "x25519", MethodHandshake, Supported)
+	if d := byName(t, r, "secp384r1").Detail; !strings.Contains(d, "alert fatal handshake_failure(40)") {
+		t.Errorf("detail lacks raw alert: %q", d)
+	}
+}
+
 func TestRunX25519BaselineSelectsMode(t *testing.T) {
 	// A server that sends a TLS alert (illegal_parameter) to any hello with
 	// an empty key_share, but handles a real share, selects x25519-share mode.
