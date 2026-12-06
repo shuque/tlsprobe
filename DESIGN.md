@@ -59,6 +59,11 @@ completed, so no KEM needs to be implemented, and any codepoint can be probed.
   - Caveat: many servers prefer a group the client already sent a key share for over their own
     order. The order seen with an empty `key_share` can therefore differ from what a browser gets,
     which is why engine 2 also runs.
+- **Mode selection:** per address, a baseline offers the whole probe set with an empty `key_share`.
+  An HRR, or a TLS 1.2 ServerHello, means empty-share mode works. A `handshake_failure` or
+  `insufficient_security` alert means the address supports none of the groups, so the per-group
+  probes are skipped. Anything else triggers a retry with a real X25519 share, and if that also gets
+  no well-formed answer the address is recorded as unprobeable. Engine 2 runs in every case.
 - **Robustness:**
   - Some servers or middleboxes may mishandle an empty `key_share`. If so, fall back to sending a
     real X25519 share (generated with `crypto/ecdh`) alongside the groups under test.
@@ -83,6 +88,9 @@ the other groups Go supports. It records:
 - whether a PQ-sized ClientHello (over one packet) fails where a classical one succeeds. This is
   a known middlebox failure mode, and worth detecting.
 
+Go ignores the order of `CurvePreferences`. It sends key shares for its top group
+(X25519MLKEM768) and that group's ECDH fallback (X25519), the same offer as Chrome.
+
 The server's TLS 1.3 signature scheme isn't available from Go. The leaf key mostly determines it.
 If it's needed exactly, it would have to come from a TLS 1.2 probe or from OpenSSL.
 
@@ -95,13 +103,16 @@ Check every codepoint against the IANA TLS Supported Groups registry before rely
 | secp256r1, secp384r1, secp521r1 | 23, 24, 25 | classical |
 | x25519, x448 | 29, 30 | classical |
 | ffdhe2048 … ffdhe8192 | 256–260 | classical, rarely used |
-| MLKEM512, MLKEM768, MLKEM1024 | 0x0200, 0x0201, 0x0202 | pure ML-KEM |
-| SecP256r1MLKEM768 | 0x11EB (4587) | hybrid |
-| X25519MLKEM768 | 0x11EC (4588) | hybrid, the browser default |
-| SecP384r1MLKEM1024 | 0x11ED (4589) | hybrid |
-| curveSM2MLKEM768 | to verify | hybrid (draft) |
-| X25519Kyber768Draft00 | 0x6399 | obsolete pre-standard hybrid; shows stale deployments |
-| SecP256r1Kyber768Draft00 | 0x639A | obsolete pre-standard hybrid |
+| MLKEM512, MLKEM768, MLKEM1024 | 512, 513, 514 | pure ML-KEM |
+| SecP256r1MLKEM512 | 4585 | hybrid (draft) |
+| MLKEM512X25519 | 4586 | hybrid (draft) |
+| SecP256r1MLKEM768 | 4587 | hybrid |
+| X25519MLKEM768 | 4588 | hybrid, the browser default |
+| SecP384r1MLKEM1024 | 4589 | hybrid |
+| curveSM2MLKEM768 | 4590 | hybrid (draft) |
+| MLKEM1024X448 | 4591 | hybrid (draft) |
+| X25519Kyber768Draft00 | 25497 (0x6399) | obsolete pre-standard hybrid; shows stale deployments |
+| SecP256r1Kyber768Draft00 | 25498 (0x639A) | obsolete pre-standard hybrid |
 
 Keep the table in one place in the code so it can be extended. Accept raw numeric codepoints on
 the command line too.
@@ -128,14 +139,20 @@ Results are per address, not per name, because CDNs and load balancers can diffe
 
 ## Implementation notes
 
-- Go, standard library only if practical. Build with `CGO_ENABLED=0`, so that a single static
+- Go 1.27 or later, standard library only if practical. The floor is 1.27 because that release adds
+  ML-DSA signature schemes to `crypto/tls`, which engine 2 needs in order to be sent a PQ
+  certificate (`CurveID` arrived in 1.25, and `HelloRetryRequest` and the SecP hybrids in 1.26). It
+  only matters for building: the measurement host gets a static binary. Build with `CGO_ENABLED=0`, so that a single static
   binary can be cross-compiled for Linux (`GOOS=linux GOARCH=amd64`) and copied to a measurement
   host.
 - Structure:
+  - a `groups` package: the one table of groups, and parsing of `-groups`
+  - a `dial` package: resolving targets, the TCP connection and the STARTTLS dialogue
   - a `probe` package: ClientHello encoding, and ServerHello/HRR/alert parsing
   - a `handshake` package: the full handshake and chain analysis
   - a `report` package: output formats
-  - the command in `cmd/tlsprobe`.
+  - the command in `cmd/tlsprobe`
+  - `internal/testserver`: loopback servers for the tests.
 - Tests:
   - Unit tests for ClientHello encoding and reply parsing, using captured byte fixtures.
   - Integration tests against local servers: Go `tls.Server` with chosen group preferences, and
