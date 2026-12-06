@@ -38,7 +38,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 }
 
 // runContext runs tlsprobe and returns the process exit status: 0 on
-// success, 2 for usage errors, 1 if the output could not be written.
+// success, 2 for usage errors, 1 if the output could not be written, and
+// 130 if ctx was cancelled (Ctrl-C) before the run finished.
 func runContext(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	opt, code := parseArgs(args, stdout, stderr)
 	if opt == nil {
@@ -55,13 +56,21 @@ func runContext(ctx context.Context, args []string, stdout, stderr io.Writer) in
 		w = report.NewText(stdout)
 	}
 
-	werr := probeAll(ctx, opt, w)
+	st, werr := probeAll(ctx, opt, w)
 	if err := w.Close(); werr == nil {
 		werr = err
 	}
 	if werr != nil {
 		fmt.Fprintf(stderr, "tlsprobe: writing output: %v\n", werr)
 		return 1
+	}
+	if ctx.Err() != nil {
+		msg := fmt.Sprintf("tlsprobe: interrupted: %d of %d addresses not probed", st.notProbed, st.addresses)
+		if st.notResolved > 0 {
+			msg += fmt.Sprintf("; %d targets not resolved", st.notResolved)
+		}
+		fmt.Fprintln(stderr, msg+" (no records written for them)")
+		return 130
 	}
 	return 0
 }
@@ -191,12 +200,27 @@ type job struct {
 	target dial.Target
 	addr   netip.Addr // invalid when the slot is a resolution failure
 	result report.AddressResult
-	done   chan struct{}
+	// skip is set when the run was cancelled before the job started or
+	// while it ran. Such a job gets no record: its errors would be the
+	// tool's own doing, not the server's.
+	skip bool
+	done chan struct{}
+}
+
+// runStats counts what a cancelled run left out.
+type runStats struct {
+	addresses   int // (target, address) pairs resolved
+	notProbed   int // of those, skipped because of cancellation
+	notResolved int // targets whose resolution was cut short
 }
 
 // probeAll resolves every target, probes every address, and writes the
-// results to w in input order. It returns the first write error.
-func probeAll(ctx context.Context, opt *options, w report.Writer) error {
+// results to w in input order. It returns the first write error. A write
+// error cancels the rest of the run, as does cancelling ctx; jobs that
+// were not started, or were interrupted, are not written.
+func probeAll(ctx context.Context, opt *options, w report.Writer) (runStats, error) {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
 	jobs := resolveAll(ctx, opt)
 	for _, j := range jobs {
 		j.done = make(chan struct{})
@@ -220,7 +244,11 @@ func probeAll(ctx context.Context, opt *options, w report.Writer) error {
 			for j := range work {
 				mu := locks[j.addr]
 				mu.Lock()
-				j.result = probeOne(ctx, opt, j.target, j.addr)
+				if ctx.Err() == nil {
+					j.result = probeOne(ctx, opt, j.target, j.addr)
+				}
+				// Cancelled before it started, or while it ran.
+				j.skip = ctx.Err() != nil
 				mu.Unlock()
 				close(j.done)
 			}
@@ -229,23 +257,45 @@ func probeAll(ctx context.Context, opt *options, w report.Writer) error {
 	go func() {
 		defer close(work)
 		for _, j := range jobs {
-			if !j.addr.IsValid() {
-				close(j.done)
-				continue
+			if j.addr.IsValid() && ctx.Err() == nil {
+				select {
+				case work <- j:
+					continue
+				case <-ctx.Done():
+				}
 			}
-			work <- j
+			if j.addr.IsValid() {
+				j.skip = true
+			}
+			close(j.done)
 		}
 	}()
 
-	var werr error
+	var (
+		st   runStats
+		werr error
+	)
 	for _, j := range jobs {
 		<-j.done
+		if j.addr.IsValid() {
+			st.addresses++
+		}
+		if j.skip {
+			if j.addr.IsValid() {
+				st.notProbed++
+			} else {
+				st.notResolved++
+			}
+			continue
+		}
 		if werr == nil {
-			werr = w.Write(j.result)
+			if werr = w.Write(j.result); werr != nil {
+				cancel() // nowhere to write: stop probing
+			}
 		}
 	}
 	wg.Wait()
-	return werr
+	return st, werr
 }
 
 // resolveAll resolves the targets, up to opt.workers at a time, and
@@ -275,7 +325,8 @@ func resolveAll(ctx context.Context, opt *options) []*job {
 		if res[i].err != nil {
 			r := newResult(opt, t, netip.Addr{})
 			r.Error = res[i].err.Error()
-			jobs = append(jobs, &job{target: t, result: r})
+			// A lookup cut short by cancellation is not a resolution failure.
+			jobs = append(jobs, &job{target: t, result: r, skip: ctx.Err() != nil})
 			continue
 		}
 		for _, a := range res[i].addrs {
@@ -317,8 +368,8 @@ func probeOne(ctx context.Context, opt *options, t dial.Target, a netip.Addr) re
 	}
 	pr := probe.Run(ctx, probe.Config{Dial: d.Dial, SNI: t.SNI, ALPN: alpn, Groups: opt.groups})
 	r.Probe = &pr
-	if !opt.noChain {
-		verifyName := t.SNI
+	if !opt.noChain && ctx.Err() == nil {
+		verifyName := t.VerifyName
 		if verifyName == "" {
 			verifyName = a.String()
 		}

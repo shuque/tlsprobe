@@ -77,7 +77,11 @@ func (c *csvWriter) row(r AddressResult) []string {
 	var version, cipher, group, hrr, alpn, leafKey, leafSig, chainKeys, verified string
 	if h := r.Handshake; h != nil {
 		version, cipher, group, alpn = h.Version, h.CipherSuite, h.Group, h.ALPN
-		hrr = strconv.FormatBool(h.HRR)
+		if h.HRR != nil {
+			hrr = strconv.FormatBool(*h.HRR)
+		}
+		// chain_keys is the verified chain (leaf to root) when verification
+		// succeeded, and the sent chain otherwise.
 		chain := h.Verified
 		if len(chain) == 0 {
 			chain = h.Sent
@@ -90,10 +94,12 @@ func (c *csvWriter) row(r AddressResult) []string {
 			keys[i] = ci.Key
 		}
 		chainKeys = strings.Join(keys, " > ")
-		// "false" only because a handshake ran and nothing verified; with no
-		// handshake the column is empty, since "false" would overstate: no
-		// verification was attempted.
-		verified = strconv.FormatBool(len(h.Verified) > 0)
+		// "false" only because a handshake completed and nothing verified.
+		// With no handshake (-nochain), or a failed one, hrr and verified
+		// stay empty, since "false" would overstate: nothing was observed.
+		if h.Error == "" {
+			verified = strconv.FormatBool(len(h.Verified) > 0)
+		}
 		if errStr == "" {
 			errStr = h.Error
 		}

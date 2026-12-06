@@ -41,6 +41,9 @@ func TestClassify(t *testing.T) {
 		{"sh12 other curve not offered", 4588, MethodEmptyShare, []uint16{4588}, Reply{Kind: ReplyServerHello12, Version: 0x0303, HasCurve: true, Curve: 23}, TLS12Fallback, "not offered"},
 		{"sh12 no curve", 4588, MethodEmptyShare, []uint16{4588}, Reply{Kind: ReplyServerHello12, Version: 0x0303}, TLS12Fallback, "no ServerKeyExchange"},
 		{"sh12 ffdhe", 256, MethodEmptyShare, []uint16{256}, Reply{Kind: ReplyServerHello12, Version: 0x0303, HasCurve: true, Curve: 23}, TLS12Fallback, "ffdhe not tested"},
+		{"sh12 tls10 same curve", 23, MethodEmptyShare, []uint16{23}, Reply{Kind: ReplyServerHello12, Version: 0x0301, HasCurve: true, Curve: 23}, Error, "TLS 1.0/1.1"},
+		{"sh12 tls11 other curve", 4588, MethodEmptyShare, []uint16{4588}, Reply{Kind: ReplyServerHello12, Version: 0x0302, HasCurve: true, Curve: 23}, Error, "TLS 1.0/1.1"},
+		{"sh12 odd legacy_version", 23, MethodX25519Share, []uint16{23, 29}, Reply{Kind: ReplyServerHello12, Version: 0x0304, HasCurve: true, Curve: 23}, Error, "legacy_version 0x0304"},
 		{"alert 40", 4588, MethodEmptyShare, []uint16{4588}, Reply{Kind: ReplyAlert, AlertLevel: 2, AlertDesc: 40}, NotSupported, "handshake_failure(40)"},
 		{"alert 71", 4588, MethodEmptyShare, []uint16{4588}, Reply{Kind: ReplyAlert, AlertLevel: 2, AlertDesc: 71}, NotSupported, "insufficient_security"},
 		{"alert 47", 4588, MethodEmptyShare, []uint16{4588}, Reply{Kind: ReplyAlert, AlertLevel: 2, AlertDesc: 47}, Error, "illegal_parameter"},
@@ -123,6 +126,8 @@ func TestAlertRecorder(t *testing.T) {
 		{"garbage", []byte("HTTP/1.1 400 Bad Request\r\n\r\n"), 5, false},
 		{"short garbage", []byte{0xff}, 1, false},
 		{"long alert record", []byte{21, 3, 3, 0, 3, 2, 40, 0}, 100, false},
+		{"warning then fatal", cat([]byte{21, 3, 3, 0, 2, 1, 112}, alert), 1, true},
+		{"warning only", []byte{21, 3, 3, 0, 2, 1, 112}, 100, false},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -139,5 +144,21 @@ func TestAlertRecorder(t *testing.T) {
 				t.Errorf("level=%d desc=%d", a.level, a.desc)
 			}
 		})
+	}
+}
+
+func TestAlertRecorderWarnings(t *testing.T) {
+	a := &alertRecorder{}
+	a.feed([]byte{21, 3, 3, 0, 2, 1, 112, 22, 3, 3, 0, 1, 2, 21, 3, 3, 0, 2, 1, 112, 21, 3, 3, 0, 2, 2, 40})
+	if !a.seen || a.level != 2 || a.desc != 40 || len(a.warnings) != 2 || a.warnings[0] != 112 {
+		t.Errorf("seen=%v level=%d desc=%d warnings=%v", a.seen, a.level, a.desc, a.warnings)
+	}
+	// close_notify and user_canceled end the exchange even at warning level.
+	for _, desc := range []byte{0, 90} {
+		a := &alertRecorder{}
+		a.feed([]byte{21, 3, 3, 0, 2, 1, desc, 21, 3, 3, 0, 2, 2, 40})
+		if !a.seen || a.level != 1 || a.desc != desc {
+			t.Errorf("warning %d: seen=%v level=%d desc=%d", desc, a.seen, a.level, a.desc)
+		}
 	}
 }

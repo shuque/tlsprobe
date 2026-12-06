@@ -6,6 +6,8 @@ import (
 	"crypto/tls"
 	"encoding/csv"
 	"encoding/json"
+	"errors"
+	"io"
 	"net"
 	"net/netip"
 	"os"
@@ -106,10 +108,10 @@ func TestTargetFlagWiring(t *testing.T) {
 		t.Fatalf("parseArgs failed with %d", code)
 	}
 	want := []dial.Target{
-		{Host: "a.example.net", Port: 8443, SNI: "front.example.com"},
-		{Host: "b.example.net", Port: 99, SNI: "front.example.com"},
-		{Host: "c.example.net", Port: 8443, SNI: "front.example.com"},
-		{Host: "d.example.net", Port: 7, SNI: "own.example.net"},
+		{Host: "a.example.net", Port: 8443, SNI: "front.example.com", VerifyName: "front.example.com"},
+		{Host: "b.example.net", Port: 99, SNI: "front.example.com", VerifyName: "front.example.com"},
+		{Host: "c.example.net", Port: 8443, SNI: "front.example.com", VerifyName: "front.example.com"},
+		{Host: "d.example.net", Port: 7, SNI: "own.example.net", VerifyName: "own.example.net"},
 	}
 	if len(opt.targets) != len(want) {
 		t.Fatalf("targets = %v", opt.targets)
@@ -339,5 +341,172 @@ func TestSameAddressProbesAreSerial(t *testing.T) {
 	}
 	if m := max.Load(); m != 1 {
 		t.Errorf("max concurrent connections to one address = %d, want 1", m)
+	}
+}
+
+// sniServer runs a TLS server that records the server_name of every
+// ClientHello it is sent (raw probes and crypto/tls handshakes alike), and
+// counts connections.
+func sniServer(t *testing.T, ca *testserver.CA) (netip.AddrPort, func() (names []string, conns int)) {
+	var (
+		mu    sync.Mutex
+		names []string
+		conns int
+	)
+	cfg := hybridConfig(t, ca)
+	cfg.GetConfigForClient = func(h *tls.ClientHelloInfo) (*tls.Config, error) {
+		mu.Lock()
+		names = append(names, h.ServerName)
+		mu.Unlock()
+		return nil, nil
+	}
+	addr := testserver.StartRaw(t, func(c net.Conn) {
+		mu.Lock()
+		conns++
+		mu.Unlock()
+		tc := tls.Server(c, cfg)
+		if tc.Handshake() == nil {
+			tc.Close()
+		}
+	})
+	return addr, func() ([]string, int) {
+		mu.Lock()
+		defer mu.Unlock()
+		return append([]string(nil), names...), conns
+	}
+}
+
+func TestBothEnginesSendSameSNI(t *testing.T) {
+	ca := testserver.NewCA(t)
+	cases := []struct {
+		field      string // the sni field of the -f line
+		wantSNI    string // server_name every ClientHello must carry
+		wantVerify string
+	}{
+		{"example.com.", "example.com", "example.com"},
+		{"127.0.0.1", "", "127.0.0.1"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.field, func(t *testing.T) {
+			addr, seen := sniServer(t, ca)
+			file := filepath.Join(t.TempDir(), "targets")
+			if err := os.WriteFile(file, []byte(addr.String()+" "+tc.field+"\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			code, out, errs := runArgs(t, "-json", "-groups", "x25519", "-timeout", "3", "-f", file)
+			if code != 0 {
+				t.Fatalf("exit %d, stderr %q", code, errs)
+			}
+			recs := jsonLines(t, out)
+			if len(recs) != 1 {
+				t.Fatalf("got %d records", len(recs))
+			}
+			rec := recs[0]
+			if st := rec["probe"].(map[string]any)["status"]; st != "ok" {
+				t.Errorf("probe status = %v", st)
+			}
+			if oc := outcomes(t, rec); oc["x25519"] != "supported" {
+				t.Errorf("outcomes = %v", oc)
+			}
+			if rec["sni"] != tc.wantSNI {
+				t.Errorf("record sni = %v, want %q", rec["sni"], tc.wantSNI)
+			}
+			if vn := rec["handshake"].(map[string]any)["verify_name"]; vn != tc.wantVerify {
+				t.Errorf("verify_name = %v, want %q", vn, tc.wantVerify)
+			}
+			names, conns := seen()
+			if len(names) != conns || conns < 3 {
+				t.Errorf("server parsed %d hellos on %d connections: %q", len(names), conns, names)
+			}
+			for i, n := range names {
+				if n != tc.wantSNI {
+					t.Errorf("hello %d server_name = %q, want %q", i, n, tc.wantSNI)
+				}
+			}
+		})
+	}
+}
+
+// countingTLS runs a TLS server that counts its connections.
+func countingTLS(t *testing.T, cfg *tls.Config, delay time.Duration) (netip.AddrPort, *atomic.Int32) {
+	var n atomic.Int32
+	addr := testserver.StartRaw(t, func(c net.Conn) {
+		n.Add(1)
+		time.Sleep(delay)
+		tc := tls.Server(c, cfg)
+		if tc.Handshake() == nil {
+			tc.Close()
+		}
+	})
+	return addr, &n
+}
+
+func TestInterruptWritesNoUnmeasuredRecords(t *testing.T) {
+	ca := testserver.NewCA(t)
+	cfg := hybridConfig(t, ca)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	first := testserver.StartTLS(t, cfg)
+	// The second address cancels the run (as Ctrl-C would) on its first
+	// connection and then holds the connection open.
+	second := testserver.StartRaw(t, func(c net.Conn) {
+		cancel()
+		io.Copy(io.Discard, c)
+	})
+	third, thirdConns := countingTLS(t, cfg, 0)
+	var out, errb bytes.Buffer
+	code := runContext(ctx, []string{"-json", "-c", "1", "-groups", "x25519", "-timeout", "5",
+		first.String(), second.String(), third.String()}, &out, &errb)
+	if code != 130 {
+		t.Errorf("exit %d, want 130; stderr %q", code, errb.String())
+	}
+	recs := jsonLines(t, out.String())
+	if len(recs) != 1 {
+		t.Fatalf("got %d records, want only the one measured before the interrupt: %s", len(recs), out.String())
+	}
+	if recs[0]["port"].(float64) != float64(first.Port()) {
+		t.Errorf("record is for port %v, want %d", recs[0]["port"], first.Port())
+	}
+	if st := recs[0]["probe"].(map[string]any)["status"]; st != "ok" {
+		t.Errorf("status = %v", st)
+	}
+	if n := thirdConns.Load(); n != 0 {
+		t.Errorf("third address got %d connections after the interrupt", n)
+	}
+	if s := errb.String(); !strings.Contains(s, "interrupted") || !strings.Contains(s, "2 of 3 addresses not probed") {
+		t.Errorf("stderr %q", s)
+	}
+}
+
+type failWriter struct{ n atomic.Int32 }
+
+func (f *failWriter) Write(p []byte) (int, error) {
+	f.n.Add(1)
+	return 0, errors.New("broken pipe")
+}
+
+func TestWriteErrorCancelsRemainingProbes(t *testing.T) {
+	ca := testserver.NewCA(t)
+	cfg := hybridConfig(t, ca)
+	first := testserver.StartTLS(t, cfg)
+	// Slow enough that the write of the first record fails while the
+	// second address is still being probed.
+	second, _ := countingTLS(t, cfg, 300*time.Millisecond)
+	third, thirdConns := countingTLS(t, cfg, 0)
+	var errb bytes.Buffer
+	start := time.Now()
+	code := runContext(context.Background(), []string{"-json", "-c", "1", "-groups", "x25519", "-timeout", "5",
+		first.String(), second.String(), third.String()}, &failWriter{}, &errb)
+	if code != 1 {
+		t.Errorf("exit %d, want 1; stderr %q", code, errb.String())
+	}
+	if !strings.Contains(errb.String(), "broken pipe") {
+		t.Errorf("stderr %q", errb.String())
+	}
+	if n := thirdConns.Load(); n != 0 {
+		t.Errorf("third address got %d connections after the write error", n)
+	}
+	if el := time.Since(start); el > 2*time.Second {
+		t.Errorf("took %v after the write error", el)
 	}
 }

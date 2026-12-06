@@ -123,3 +123,40 @@ func TestDialRefused(t *testing.T) {
 		t.Fatal("want error")
 	}
 }
+
+func TestStartTLSErrorQuotesLastReply(t *testing.T) {
+	addr := testserver.StartRaw(t, func(c net.Conn) {
+		c.Write([]byte("421 4.7.0 too many connections\x1b[2J\r\n"))
+		io.Copy(io.Discard, c)
+	})
+	_, err := Dialer{Addr: addr, StartTLS: "smtp", Timeout: 2 * time.Second}.Dial(context.Background())
+	var se *StartTLSError
+	if !errors.As(err, &se) {
+		t.Fatalf("err = %v, want *StartTLSError", err)
+	}
+	msg := err.Error()
+	if !strings.Contains(msg, "(421)") || !strings.Contains(msg, `server said "421 4.7.0 too many connections\x1b[2J"`) {
+		t.Errorf("Error() = %q", msg)
+	}
+	if strings.ContainsRune(msg, 0x1b) {
+		t.Errorf("raw control character in %q", msg)
+	}
+}
+
+func TestStartTLSErrorFormat(t *testing.T) {
+	long := strings.Repeat("x", 300)
+	cases := []struct {
+		transcript, want string
+	}{
+		{"", "starttls: boom"},
+		{"recv: 220 hi\nsend: EHLO a\nrecv: 250-a\nrecv: 250 8BITMIME\n", `starttls: boom; server said "250 8BITMIME"`},
+		{"recv: 220 hi\nsend: EHLO a\n", `starttls: boom; server said "220 hi"`},
+		{"recv: 554 café\n", `starttls: boom; server said "554 caf\u00e9"`},
+		{"recv: " + long + "\n", `starttls: boom; server said "` + long[:200] + `"...`},
+	}
+	for _, c := range cases {
+		if got := (&StartTLSError{Transcript: c.transcript, Err: errors.New("boom")}).Error(); got != c.want {
+			t.Errorf("transcript %q: Error() = %q, want %q", c.transcript, got, c.want)
+		}
+	}
+}

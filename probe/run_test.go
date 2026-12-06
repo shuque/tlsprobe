@@ -5,6 +5,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/pem"
+	"io"
 	"net"
 	"net/netip"
 	"os"
@@ -13,6 +14,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -91,17 +93,149 @@ func TestRunTLS12OnlyServer(t *testing.T) {
 }
 
 func TestRunNoCommonGroup(t *testing.T) {
+	// Both baselines are refused (the x25519 added to baseline 2 is not
+	// supported either): no supported group, per-group probes skipped.
+	addr := testserver.StartTLS(t, serverCfg(t, func(c *tls.Config) {
+		c.CurvePreferences = []tls.CurveID{tls.CurveP256}
+		c.MinVersion = tls.VersionTLS13
+	}))
+	gs := []groups.Group{grp(t, 512), grp(t, 513)}
+	r := Run(context.Background(), Config{Dial: dialTo(addr), SNI: "example.com", Groups: gs})
+	if r.Status != StatusNoSupportedGroup || r.Mode != "" || len(r.Groups) != 0 || len(r.Baseline) != 2 {
+		t.Fatalf("status=%s groups=%d baseline=%v", r.Status, len(r.Groups), r.Baseline)
+	}
+	for _, o := range r.Baseline {
+		if !strings.Contains(o.Reply, "handshake_failure") {
+			t.Errorf("baseline reply %q", o.Reply)
+		}
+	}
+}
+
+func TestRunRefusalThenX25519Answer(t *testing.T) {
+	// Baseline 1 is refused, but baseline 2's added x25519 is accepted, so
+	// the refusal is not taken as proof of no supported group. The groups
+	// are probed in x25519-share mode and come out inconclusive.
 	addr := testserver.StartTLS(t, serverCfg(t, func(c *tls.Config) {
 		c.CurvePreferences = []tls.CurveID{tls.X25519}
 		c.MinVersion = tls.VersionTLS13
 	}))
 	gs := []groups.Group{grp(t, 512), grp(t, 513)}
 	r := Run(context.Background(), Config{Dial: dialTo(addr), SNI: "example.com", Groups: gs})
-	if r.Status != StatusNoSupportedGroup || len(r.Groups) != 0 || len(r.Baseline) != 1 {
-		t.Fatalf("status=%s groups=%d baseline=%v", r.Status, len(r.Groups), r.Baseline)
+	if r.Status != StatusOK || r.Mode != MethodX25519Share || len(r.Baseline) != 2 {
+		t.Fatalf("status=%s mode=%s baseline=%v", r.Status, r.Mode, r.Baseline)
+	}
+	want(t, r, "MLKEM512", MethodX25519Share, Inconclusive)
+	want(t, r, "MLKEM768", MethodX25519Share, Inconclusive)
+}
+
+// emptyShareSplitter runs a server that answers a hello with an empty
+// key_share (which ends in 00 33 00 02 00 00) with emptyReply, and hands
+// any other hello to a crypto/tls server.
+func emptyShareSplitter(t *testing.T, srv *tls.Config, emptyReply []byte) netip.AddrPort {
+	return testserver.StartRaw(t, func(c net.Conn) {
+		buf := make([]byte, 4096)
+		n, _ := c.Read(buf)
+		if strings.Contains(string(buf[:n]), "\x00\x33\x00\x02\x00\x00") {
+			c.Write(emptyReply)
+			return
+		}
+		tc := tls.Server(&prefixConn{Conn: c, pre: buf[:n]}, srv)
+		tc.Handshake()
+		tc.Close()
+	})
+}
+
+func TestRunEmptyShareRefusedSelectsX25519Mode(t *testing.T) {
+	// A server that answers an empty key_share with handshake_failure
+	// instead of an HRR, but negotiates normally with a real share.
+	srv := serverCfg(t, func(c *tls.Config) {
+		c.CurvePreferences = []tls.CurveID{tls.X25519MLKEM768, tls.X25519}
+		c.MinVersion = tls.VersionTLS13
+	})
+	addr := emptyShareSplitter(t, srv, []byte{21, 3, 3, 0, 2, 2, 40})
+	gs := []groups.Group{grp(t, 4588), grp(t, 512)}
+	r := Run(context.Background(), Config{Dial: dialTo(addr), SNI: "example.com", Groups: gs})
+	if r.Status != StatusOK || r.Mode != MethodX25519Share || len(r.Baseline) != 2 {
+		t.Fatalf("status=%s mode=%s baseline=%v", r.Status, r.Mode, r.Baseline)
 	}
 	if !strings.Contains(r.Baseline[0].Reply, "handshake_failure") {
-		t.Errorf("baseline reply %q", r.Baseline[0].Reply)
+		t.Errorf("baseline 1 %q", r.Baseline[0].Reply)
+	}
+	want(t, r, "X25519MLKEM768", MethodHandshake, Supported)
+	want(t, r, "MLKEM512", MethodX25519Share, Inconclusive)
+}
+
+// sh12Fixture returns the captured TLS 1.2 ServerHello flight (P-256),
+// with the legacy_version set to version and, if downgrade, the random
+// ending in the DOWNGRD\x01 sentinel. The ServerHello is in the first
+// record: 5-byte record header, 4-byte handshake header, then
+// legacy_version and random.
+func sh12Fixture(t *testing.T, version uint16, downgrade bool) []byte {
+	b := load(t, "sh12_p256")
+	b[9], b[10] = byte(version>>8), byte(version)
+	if downgrade {
+		copy(b[11+24:], []byte{0x44, 0x4F, 0x57, 0x4E, 0x47, 0x52, 0x44, 0x01})
+	}
+	return b
+}
+
+func TestRunDowngradeBaselineThenTLS13(t *testing.T) {
+	// TLS 1.2 with the downgrade sentinel for an empty share, TLS 1.3 for a
+	// real one: baseline 2 decides, and the mode is x25519-share.
+	srv := serverCfg(t, func(c *tls.Config) {
+		c.CurvePreferences = []tls.CurveID{tls.X25519MLKEM768, tls.X25519}
+	})
+	addr := emptyShareSplitter(t, srv, sh12Fixture(t, 0x0303, true))
+	gs := []groups.Group{grp(t, 4588), grp(t, 29)}
+	r := Run(context.Background(), Config{Dial: dialTo(addr), SNI: "example.com", Groups: gs})
+	if r.Status != StatusOK || r.Mode != MethodX25519Share || len(r.Baseline) != 2 {
+		t.Fatalf("status=%s mode=%s baseline=%v", r.Status, r.Mode, r.Baseline)
+	}
+	if !strings.Contains(r.Baseline[0].Reply, "downgrade") {
+		t.Errorf("baseline 1 %q", r.Baseline[0].Reply)
+	}
+	want(t, r, "X25519MLKEM768", MethodHandshake, Supported)
+	want(t, r, "x25519", MethodHandshake, Supported)
+}
+
+func TestRunDowngradeBaselineBothTLS12(t *testing.T) {
+	// TLS 1.2 with the sentinel to every hello: baseline 2 is run, and is
+	// TLS 1.2 too, so empty-share mode stands with both answers recorded.
+	fix := sh12Fixture(t, 0x0303, true)
+	addr := testserver.StartRaw(t, func(c net.Conn) {
+		c.Read(make([]byte, 4096))
+		c.Write(fix)
+	})
+	gs := []groups.Group{grp(t, 23), grp(t, 4588)}
+	r := Run(context.Background(), Config{Dial: dialTo(addr), SNI: "example.com", Groups: gs})
+	if r.Status != StatusOK || r.Mode != MethodEmptyShare || len(r.Baseline) != 2 {
+		t.Fatalf("status=%s mode=%s baseline=%v", r.Status, r.Mode, r.Baseline)
+	}
+	for _, o := range r.Baseline {
+		if !strings.Contains(o.Reply, "serverhello-tls12") || !strings.Contains(o.Reply, "downgrade") {
+			t.Errorf("baseline %s: %q", o.Method, o.Reply)
+		}
+	}
+	want(t, r, "secp256r1", MethodEmptyShare, SupportedTLS12)
+	want(t, r, "X25519MLKEM768", MethodEmptyShare, TLS12Fallback)
+}
+
+func TestRunTLS10Server(t *testing.T) {
+	// A TLS 1.0 ServerHello is not a TLS 1.2 answer: neither baseline
+	// accepts it, and the address is unprobeable.
+	fix := sh12Fixture(t, 0x0301, false)
+	addr := testserver.StartRaw(t, func(c net.Conn) {
+		c.Read(make([]byte, 4096))
+		c.Write(fix)
+	})
+	r := Run(context.Background(), Config{Dial: dialTo(addr), SNI: "example.com", Groups: []groups.Group{grp(t, 23)}})
+	if r.Status != StatusUnprobeable || len(r.Baseline) != 2 || len(r.Groups) != 0 {
+		t.Fatalf("status=%s mode=%s baseline=%v", r.Status, r.Mode, r.Baseline)
+	}
+	for _, o := range r.Baseline {
+		if !strings.Contains(o.Reply, "version=0x0301") {
+			t.Errorf("baseline %s: %q", o.Method, o.Reply)
+		}
 	}
 }
 
@@ -334,4 +468,69 @@ func TestRunOpenSSLServer(t *testing.T) {
 	want(t, r, "SecP256r1MLKEM768", r.Mode, Supported)
 	want(t, r, "X25519MLKEM768", r.Mode, NotSupported)
 	want(t, r, "x25519", r.Mode, NotSupported)
+}
+
+func TestRunWarningThenFatalAlert(t *testing.T) {
+	// A server that answers every hello with a warning unrecognized_name
+	// followed by a fatal handshake_failure. Both engine-1 methods must
+	// skip the warning and classify on the fatal alert.
+	addr := testserver.StartRaw(t, func(c net.Conn) {
+		c.Read(make([]byte, 4096))
+		c.Write([]byte{21, 3, 3, 0, 2, 1, 112, 21, 3, 3, 0, 2, 2, 40})
+	})
+	gs := []groups.Group{grp(t, 29), grp(t, 513)}
+	r := Run(context.Background(), Config{Dial: dialTo(addr), SNI: "example.com", Groups: gs, forceMode: MethodX25519Share})
+	want(t, r, "x25519", MethodHandshake, NotSupported)
+	want(t, r, "MLKEM768", MethodX25519Share, NotSupported)
+	for _, name := range []string{"x25519", "MLKEM768"} {
+		d := byName(t, r, name).Detail
+		if !strings.Contains(d, "alert fatal handshake_failure(40)") || !strings.Contains(d, "warnings=unrecognized_name(112)") {
+			t.Errorf("%s detail = %q", name, d)
+		}
+	}
+}
+
+func TestRunStopsWhenCancelled(t *testing.T) {
+	// The context is cancelled while the third connection (the second group
+	// probe) is open. Run must stop there and keep only the probes that
+	// finished before the cancellation: none built from its own errors.
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	cfg := serverCfg(t, func(c *tls.Config) {
+		c.CurvePreferences = []tls.CurveID{tls.X25519MLKEM768}
+		c.MinVersion = tls.VersionTLS13
+	})
+	var conns atomic.Int32
+	addr := testserver.StartRaw(t, func(c net.Conn) {
+		if conns.Add(1) == 3 {
+			cancel()
+			io.Copy(io.Discard, c)
+			return
+		}
+		tls.Server(c, cfg).Handshake()
+	})
+	all := groups.All()
+	r := Run(ctx, Config{Dial: dialTo(addr), SNI: "example.com", Groups: all})
+	if len(r.Groups) != 1 {
+		t.Errorf("got %d group results after cancellation, want 1: %+v", len(r.Groups), r.Groups)
+	}
+	for _, g := range r.Groups {
+		if strings.Contains(g.Detail, "canceled") || strings.Contains(g.Detail, "closed network connection") {
+			t.Errorf("%s: result built from the cancellation: %s", g.Group.Name, g.Detail)
+		}
+	}
+	if n := conns.Load(); n != 3 {
+		t.Errorf("%d connections, want 3", n)
+	}
+}
+
+func TestRunCancelledBeforeStart(t *testing.T) {
+	var conns atomic.Int32
+	addr := testserver.StartRaw(t, func(c net.Conn) { conns.Add(1) })
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	r := Run(ctx, Config{Dial: dialTo(addr), SNI: "example.com", Groups: []groups.Group{grp(t, 29)}})
+	if len(r.Baseline) != 0 || len(r.Groups) != 0 || conns.Load() != 0 {
+		t.Errorf("result %+v, %d connections; want nothing", r, conns.Load())
+	}
 }

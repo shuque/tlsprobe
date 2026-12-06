@@ -17,7 +17,7 @@ type Result struct {
 	Version     string     `json:"tls_version,omitempty"`
 	CipherSuite string     `json:"cipher,omitempty"`
 	Group       string     `json:"negotiated_group,omitempty"`
-	HRR         bool       `json:"hrr"`
+	HRR         *bool      `json:"hrr,omitempty"` // nil unless the handshake completed
 	ALPN        string     `json:"alpn,omitempty"`
 	Sent        []CertInfo `json:"sent_chain,omitempty"`
 	Verified    []CertInfo `json:"verified_chain,omitempty"` // leaf .. root
@@ -41,7 +41,7 @@ func Run(ctx context.Context, cfg Config) Result {
 	var res Result
 	conn, err := cfg.Dial(ctx)
 	if err != nil {
-		res.Error = err.Error()
+		res.Error = "dial: " + err.Error() // as engine 1 records it
 		return res
 	}
 	defer conn.Close()
@@ -65,7 +65,8 @@ func Run(ctx context.Context, cfg Config) Result {
 	if cs.CurveID != 0 {
 		res.Group = groups.Name(uint16(cs.CurveID))
 	}
-	res.HRR = cs.HelloRetryRequest
+	hrr := cs.HelloRetryRequest
+	res.HRR = &hrr
 	res.ALPN = cs.NegotiatedProtocol
 
 	for _, c := range cs.PeerCertificates {

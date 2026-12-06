@@ -48,7 +48,16 @@ type Config struct {
 
 // Run probes one address: it picks a mode with the baseline probes, then
 // probes each group in cfg.Groups order.
+//
+// If ctx is cancelled, Run stops before the next probe. A probe that was
+// cut short by the cancellation is dropped, not recorded as an error, so
+// Groups holds only the probes that finished; if the mode was not yet
+// decided, the result is the zero Result. Callers should check ctx.Err()
+// and treat such a result as incomplete.
 func Run(ctx context.Context, cfg Config) Result {
+	if ctx.Err() != nil {
+		return Result{}
+	}
 	rnd := cfg.Rand
 	if rnd == nil {
 		rnd = rand.Reader
@@ -64,51 +73,97 @@ func Run(ctx context.Context, cfg Config) Result {
 	if cfg.forceMode != "" {
 		res.Status, res.Mode = StatusOK, cfg.forceMode
 	} else {
-		ids := make([]uint16, len(cfg.Groups))
-		for i, g := range cfg.Groups {
-			ids[i] = g.ID
+		var ok bool
+		if res, ok = selectMode(ctx, cfg, rnd, share); !ok {
+			return Result{}
 		}
-		// Baseline 1: the whole probe set, empty key_share.
-		r1, o1 := rawProbe(ctx, cfg, rnd, ids, nil)
-		res.Baseline = append(res.Baseline, Observation{MethodEmptyShare, o1})
-		switch {
-		case r1.Kind == ReplyHRR || r1.Kind == ReplyServerHello12:
-			res.Status, res.Mode = StatusOK, MethodEmptyShare
-		case r1.Kind == ReplyAlert && isRefusal(r1.AlertDesc):
-			res.Status = StatusNoSupportedGroup
+		if res.Status != StatusOK {
 			return res
-		default:
-			// Baseline 2: add x25519 if absent and send a real share.
-			ids2 := ids
-			if !containsID(ids, idX25519) {
-				ids2 = append(append([]uint16(nil), ids...), idX25519)
-			}
-			r2, o2 := rawProbe(ctx, cfg, rnd, ids2, share)
-			res.Baseline = append(res.Baseline, Observation{MethodX25519Share, o2})
-			if wellFormed(r2) {
-				res.Status, res.Mode = StatusOK, MethodX25519Share
-			} else {
-				res.Status = StatusUnprobeable
-				return res
-			}
 		}
 	}
 
 	for _, g := range cfg.Groups {
-		res.Groups = append(res.Groups, probeGroup(ctx, cfg, rnd, share, res.Mode, g))
+		if ctx.Err() != nil {
+			break
+		}
+		gr := probeGroup(ctx, cfg, rnd, share, res.Mode, g)
+		if ctx.Err() != nil {
+			break // cut short: the outcome would be the tool's own doing
+		}
+		res.Groups = append(res.Groups, gr)
 	}
 	return res
+}
+
+// selectMode runs the baseline probes and decides the address's status
+// and mode:
+//
+//   - Baseline 1 offers the whole probe set with an empty key_share. An
+//     HRR, or a TLS 1.2 ServerHello without the downgrade sentinel, selects
+//     empty-share mode. Anything else, including a handshake_failure or
+//     insufficient_security refusal and a TLS 1.2 ServerHello with the
+//     sentinel, goes on to baseline 2.
+//   - Baseline 2 adds x25519 if absent and sends a real X25519 share.
+//   - After a TLS 1.2-with-sentinel baseline 1: a TLS 1.3 answer (HRR or
+//     ServerHello) selects x25519-share mode; anything else keeps
+//     empty-share mode, on the strength of baseline 1's TLS 1.2 answer.
+//   - After a refusal in baseline 1: a refusal in baseline 2 too means no
+//     supported group; any other well-formed answer selects x25519-share
+//     mode; anything else is unprobeable.
+//   - After any other baseline 1: a well-formed baseline 2 (HRR,
+//     ServerHello, refusal) selects x25519-share mode; anything else is
+//     unprobeable.
+//
+// It returns ok=false if ctx was cancelled before the decision was made.
+func selectMode(ctx context.Context, cfg Config, rnd io.Reader, share []KeyShare) (res Result, ok bool) {
+	ids := make([]uint16, len(cfg.Groups))
+	for i, g := range cfg.Groups {
+		ids[i] = g.ID
+	}
+	r1, o1 := rawProbe(ctx, cfg, rnd, ids, nil)
+	if ctx.Err() != nil {
+		return Result{}, false
+	}
+	res.Baseline = append(res.Baseline, Observation{MethodEmptyShare, o1})
+	if r1.Kind == ReplyHRR || (r1.isTLS12() && !r1.Downgrade) {
+		res.Status, res.Mode = StatusOK, MethodEmptyShare
+		return res, true
+	}
+
+	ids2 := ids
+	if !containsID(ids, idX25519) {
+		ids2 = append(append([]uint16(nil), ids...), idX25519)
+	}
+	r2, o2 := rawProbe(ctx, cfg, rnd, ids2, share)
+	if ctx.Err() != nil {
+		return Result{}, false
+	}
+	res.Baseline = append(res.Baseline, Observation{MethodX25519Share, o2})
+	switch {
+	case r1.isTLS12(): // with the downgrade sentinel
+		res.Status, res.Mode = StatusOK, MethodEmptyShare
+		if r2.Kind == ReplyHRR || r2.Kind == ReplyServerHello13 {
+			res.Mode = MethodX25519Share
+		}
+	case r1.isRefusal() && r2.isRefusal():
+		res.Status = StatusNoSupportedGroup
+	case wellFormed(r2):
+		res.Status, res.Mode = StatusOK, MethodX25519Share
+	default:
+		res.Status = StatusUnprobeable
+	}
+	return res, true
 }
 
 // wellFormed reports whether a baseline-2 reply counts as a real TLS answer.
 func wellFormed(r Reply) bool {
 	switch r.Kind {
-	case ReplyHRR, ReplyServerHello13, ReplyServerHello12:
+	case ReplyHRR, ReplyServerHello13:
 		return true
-	case ReplyAlert:
-		return isRefusal(r.AlertDesc)
+	case ReplyServerHello12:
+		return r.isTLS12() // not a TLS 1.0 or 1.1 answer
 	}
-	return false
+	return r.isRefusal()
 }
 
 // rawProbe sends one hello on a fresh connection and reads the reply. The
@@ -183,18 +238,30 @@ func handshakeProbe(ctx context.Context, cfg Config, g groups.Group) (Outcome, s
 		// error to the chain without changing the message.
 		err = fmt.Errorf("%w%.0w", err, tls.AlertError(rec.desc))
 		o, d := ClassifyHandshake(g, tc.ConnectionState(), err)
-		return o, d + "; " + Reply{Kind: ReplyAlert, AlertLevel: rec.level, AlertDesc: rec.desc}.Summary()
+		return o, d + "; " + Reply{Kind: ReplyAlert, AlertLevel: rec.level, AlertDesc: rec.desc, Warnings: rec.warnings}.Summary()
 	}
-	return ClassifyHandshake(g, tc.ConnectionState(), err)
+	o, d := ClassifyHandshake(g, tc.ConnectionState(), err)
+	if len(rec.warnings) > 0 {
+		d += ";" + warningsSummary(rec.warnings)
+	}
+	return o, d
 }
 
+// maxRecordedWarnings bounds alertRecorder.warnings. crypto/tls itself
+// gives up after a few useless records.
+const maxRecordedWarnings = 16
+
 // alertRecorder passes a connection's bytes through unchanged while
-// parsing the server-to-client stream as TLS records. It notes the first
-// plaintext alert (before any ChangeSpec or application data record).
+// parsing the server-to-client stream as TLS records. Like ReadReply (and
+// crypto/tls before the ServerHello), it skips warning alerts other than
+// close_notify and user_canceled, noting their descriptions, and records
+// the first other plaintext alert (before any ChangeCipherSpec or
+// application data record).
 type alertRecorder struct {
 	net.Conn
 	seen         bool
 	level, desc  uint8
+	warnings     []uint8 // warning alerts skipped, in order
 	done         bool
 	hdr          [5]byte
 	hdrN         int
@@ -219,7 +286,15 @@ func (a *alertRecorder) feed(b []byte) {
 			a.skip -= k
 			b = b[k:]
 			if a.skip == 0 && a.collectAlert {
-				a.level, a.desc, a.seen, a.done = a.alertBody[0], a.alertBody[1], true, true
+				level, desc := a.alertBody[0], a.alertBody[1]
+				a.collectAlert, a.alertBody = false, a.alertBody[:0]
+				if isSkippedWarning(level, desc) {
+					if len(a.warnings) < maxRecordedWarnings {
+						a.warnings = append(a.warnings, desc)
+					}
+				} else {
+					a.level, a.desc, a.seen, a.done = level, desc, true, true
+				}
 			}
 			continue
 		}

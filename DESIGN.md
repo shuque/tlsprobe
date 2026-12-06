@@ -60,10 +60,19 @@ completed, so no KEM needs to be implemented, and any codepoint can be probed.
     order. The order seen with an empty `key_share` can therefore differ from what a browser gets,
     which is why engine 2 also runs.
 - **Mode selection:** per address, a baseline offers the whole probe set with an empty `key_share`.
-  An HRR, or a TLS 1.2 ServerHello, means empty-share mode works. A `handshake_failure` or
-  `insufficient_security` alert means the address supports none of the groups, so the per-group
-  probes are skipped. Anything else triggers a retry with a real X25519 share, and if that also gets
-  no well-formed answer the address is recorded as unprobeable. Engine 2 runs in every case.
+  An HRR, or a TLS 1.2 ServerHello without the downgrade sentinel, means empty-share mode works.
+  Anything else, including a `handshake_failure` or `insufficient_security` alert and a TLS 1.2
+  ServerHello with the sentinel, triggers a second baseline with a real X25519 share (x25519 added
+  to the offer). Then:
+  - after a TLS 1.2-with-sentinel first baseline, a TLS 1.3 answer selects X25519-share mode, and
+    anything else keeps empty-share mode on the strength of the first answer
+  - if both baselines are refused (`handshake_failure` or `insufficient_security`), the address
+    supports none of the groups, and the per-group probes are skipped
+  - otherwise a well-formed answer (HRR, ServerHello, refusal) selects X25519-share mode, and
+    anything else (including a TLS 1.0/1.1 ServerHello) makes the address unprobeable.
+
+  A refusal of an empty `key_share` alone is not proof: some servers refuse an empty share but
+  negotiate normally with a real one. Engine 2 runs in every case.
 - **Robustness:**
   - Some servers or middleboxes may mishandle an empty `key_share`. If so, fall back to sending a
     real X25519 share (generated with `crypto/ecdh`) alongside the groups under test.
@@ -142,9 +151,9 @@ Results are per address, not per name, because CDNs and load balancers can diffe
 - Go 1.27 or later, standard library only if practical. The floor is 1.27 because that release adds
   ML-DSA signature schemes to `crypto/tls`, which engine 2 needs in order to be sent a PQ
   certificate (`CurveID` arrived in 1.25, and `HelloRetryRequest` and the SecP hybrids in 1.26). It
-  only matters for building: the measurement host gets a static binary. Build with `CGO_ENABLED=0`, so that a single static
-  binary can be cross-compiled for Linux (`GOOS=linux GOARCH=amd64`) and copied to a measurement
-  host.
+  only matters for building: the measurement host gets a static binary. Build with
+  `CGO_ENABLED=0`, so that a single static binary can be cross-compiled for Linux
+  (`GOOS=linux GOARCH=amd64`) and copied to a measurement host.
 - Structure:
   - a `groups` package: the one table of groups, and parsing of `-groups`
   - a `dial` package: resolving targets, the TCP connection and the STARTTLS dialogue
@@ -157,8 +166,9 @@ Results are per address, not per name, because CDNs and load balancers can diffe
   - Unit tests for ClientHello encoding and reply parsing, using captured byte fixtures.
   - Integration tests against local servers: Go `tls.Server` with chosen group preferences, and
     `openssl s_server -groups ...` where available.
-- STARTTLS code can be adapted from gotls (github.com/shuque/gotls, the `dane` package's
-  `DialStartTLS`).
+- The SMTP STARTTLS dialogue is adapted from the `dane` package's `DoSMTP`
+  (github.com/shuque/dane, MIT licence), with attribution in the source. Nothing is taken from
+  gotls, and `dane` is not imported.
 
 ## Measurement caveat
 

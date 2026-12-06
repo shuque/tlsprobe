@@ -138,10 +138,7 @@ func readReply(r io.Reader, warnings *[]uint8) Reply {
 				return errReply("alert record of %d bytes", length)
 			}
 			level, desc := body[0], body[1]
-			// A warning alert doesn't end a TLS 1.2 handshake (for example
-			// unrecognized_name before the ServerHello), so keep reading.
-			// close_notify and user_canceled do end the exchange.
-			if level == 1 && desc != 0 && desc != 90 {
+			if isSkippedWarning(level, desc) {
 				*warnings = append(*warnings, desc)
 				continue
 			}
@@ -322,17 +319,42 @@ func parseServerHello(msg []byte) (Reply, bool) {
 	return rep, false
 }
 
+// isSkippedWarning reports whether an alert is one that doesn't end the
+// handshake: a warning (for example unrecognized_name before the
+// ServerHello) other than close_notify and user_canceled, which do end
+// the exchange. Such alerts are noted and reading goes on.
+func isSkippedWarning(level, desc uint8) bool {
+	return level == 1 && desc != 0 && desc != 90
+}
+
+// isTLS12 reports whether r is a TLS 1.2 ServerHello. A ServerHello with
+// no supported_versions whose legacy_version is TLS 1.0 or 1.1 is not.
+func (r Reply) isTLS12() bool {
+	return r.Kind == ReplyServerHello12 && r.Version == 0x0303
+}
+
+// isRefusal reports whether r is a handshake_failure or
+// insufficient_security alert.
+func (r Reply) isRefusal() bool {
+	return r.Kind == ReplyAlert && isRefusal(r.AlertDesc)
+}
+
 // Summary is a one-line raw observation.
 func (r Reply) Summary() string {
 	s := r.summary()
 	if len(r.Warnings) > 0 {
-		names := make([]string, len(r.Warnings))
-		for i, d := range r.Warnings {
-			names[i] = fmt.Sprintf("%s(%d)", AlertName(d), d)
-		}
-		s += " warnings=" + strings.Join(names, ",")
+		s += warningsSummary(r.Warnings)
 	}
 	return s
+}
+
+// warningsSummary formats skipped warning alerts as " warnings=a(n),b(m)".
+func warningsSummary(ws []uint8) string {
+	names := make([]string, len(ws))
+	for i, d := range ws {
+		names[i] = fmt.Sprintf("%s(%d)", AlertName(d), d)
+	}
+	return " warnings=" + strings.Join(names, ",")
 }
 
 func (r Reply) summary() string {

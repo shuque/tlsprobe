@@ -38,7 +38,7 @@ func TestRunVerified(t *testing.T) {
 	if r.Error != "" {
 		t.Fatalf("Error = %q", r.Error)
 	}
-	if r.Version != "TLS 1.3" || r.Group != "X25519MLKEM768" || r.HRR {
+	if r.Version != "TLS 1.3" || r.Group != "X25519MLKEM768" || r.HRR == nil || *r.HRR {
 		t.Errorf("version %q group %q hrr %v", r.Version, r.Group, r.HRR)
 	}
 	if r.CipherSuite == "" {
@@ -68,7 +68,7 @@ func TestRunHRR(t *testing.T) {
 	if r.Error != "" {
 		t.Fatalf("Error = %q", r.Error)
 	}
-	if r.Group != "secp384r1" || !r.HRR {
+	if r.Group != "secp384r1" || r.HRR == nil || !*r.HRR {
 		t.Errorf("group %q hrr %v", r.Group, r.HRR)
 	}
 }
@@ -139,6 +139,9 @@ func TestRunMLDSALeafTLS12(t *testing.T) {
 	if !strings.Contains(r.Error, "remote error") {
 		t.Errorf("Error = %q, want a remote (server-side) abort", r.Error)
 	}
+	if r.HRR != nil {
+		t.Errorf("HRR = %v on a failed handshake, want nil (not observed)", *r.HRR)
+	}
 }
 
 func TestRunTLS12(t *testing.T) {
@@ -157,10 +160,10 @@ func TestRunTLS12(t *testing.T) {
 func TestRunDialError(t *testing.T) {
 	boom := errors.New("boom refused")
 	r := Run(context.Background(), Config{Dial: func(context.Context) (net.Conn, error) { return nil, boom }})
-	if !strings.Contains(r.Error, "boom refused") {
+	if !strings.HasPrefix(r.Error, "dial: ") || !strings.Contains(r.Error, "boom refused") {
 		t.Errorf("Error = %q", r.Error)
 	}
-	if r.Version != "" || r.Sent != nil || r.Verified != nil || r.VerifyError != "" || r.VerifyName != "" {
+	if r.Version != "" || r.HRR != nil || r.Sent != nil || r.Verified != nil || r.VerifyError != "" || r.VerifyName != "" {
 		t.Errorf("other fields set: %+v", r)
 	}
 }

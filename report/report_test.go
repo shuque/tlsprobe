@@ -53,6 +53,7 @@ func fixture(t *testing.T) AddressResult {
 			Version:     "TLS 1.3",
 			CipherSuite: "TLS_AES_128_GCM_SHA256",
 			Group:       "X25519MLKEM768",
+			HRR:         new(bool),
 			ALPN:        "h2",
 			Sent: []handshake.CertInfo{
 				{Subject: "CN=example.com", Issuer: "CN=Test CA", Key: "ECDSA-P256", SigAlg: "ECDSA-SHA384", NotAfter: t0.AddDate(1, 0, 0)},
@@ -99,6 +100,9 @@ func TestJSONL(t *testing.T) {
 			t.Fatalf("bad JSON %q: %v", l, err)
 		}
 		recs = append(recs, m)
+	}
+	if hrr, ok := recs[0]["handshake"].(map[string]any)["hrr"]; !ok || hrr != false {
+		t.Errorf("hrr = %v (present %v), want false", hrr, ok)
 	}
 	if recs[0]["schema_version"] != float64(1) {
 		t.Errorf("schema_version = %v", recs[0]["schema_version"])
@@ -243,6 +247,64 @@ func TestCSVStatusAndSentChain(t *testing.T) {
 	}
 }
 
+// failedHandshake is a record whose engine-2 handshake failed.
+func failedHandshake(t *testing.T) AddressResult {
+	r := fixture(t)
+	r.Handshake = &handshake.Result{Error: "remote error: tls: handshake failure"}
+	return r
+}
+
+func TestFailedHandshakeClaimsNothing(t *testing.T) {
+	var buf bytes.Buffer
+	w := NewCSV(&buf, probed(t))
+	if err := w.Write(failedHandshake(t)); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	rows := readCSV(t, buf.String())
+	col := map[string]int{}
+	for i, h := range rows[0] {
+		col[h] = i
+	}
+	row := rows[1]
+	for _, c := range []string{"hrr", "verified", "tls_version", "chain_keys"} {
+		if row[col[c]] != "" {
+			t.Errorf("csv %s = %q, want empty for a failed handshake", c, row[col[c]])
+		}
+	}
+	if row[col["error"]] != "remote error: tls: handshake failure" {
+		t.Errorf("csv error = %q", row[col["error"]])
+	}
+
+	buf.Reset()
+	j := NewJSONL(&buf)
+	if err := j.Write(failedHandshake(t)); err != nil {
+		t.Fatal(err)
+	}
+	var m map[string]any
+	if err := json.Unmarshal(buf.Bytes(), &m); err != nil {
+		t.Fatal(err)
+	}
+	hs := m["handshake"].(map[string]any)
+	if _, ok := hs["hrr"]; ok {
+		t.Errorf("json hrr present for a failed handshake: %v", hs)
+	}
+	if m["schema_version"] != float64(1) {
+		t.Errorf("schema_version = %v", m["schema_version"])
+	}
+
+	buf.Reset()
+	tw := NewText(&buf)
+	if err := tw.Write(failedHandshake(t)); err != nil {
+		t.Fatal(err)
+	}
+	if out := buf.String(); strings.Contains(out, "hrr=") || !strings.Contains(out, "handshake error: remote error") {
+		t.Errorf("text:\n%s", out)
+	}
+}
+
 func TestCSVNoRows(t *testing.T) {
 	var buf bytes.Buffer
 	w := NewCSV(&buf, probed(t))
@@ -275,6 +337,31 @@ func TestText(t *testing.T) {
 	}
 	if n := strings.Count(out, "Note: \"inconclusive\""); n != 1 {
 		t.Errorf("inconclusive note appears %d times, want 1", n)
+	}
+}
+
+func TestTextMethodColumn(t *testing.T) {
+	var buf bytes.Buffer
+	w := NewText(&buf)
+	r := fixture(t)
+	// Empty-share mode: the mode line says it all, no per-row method.
+	if err := w.Write(r); err != nil {
+		t.Fatal(err)
+	}
+	if out := buf.String(); strings.Contains(out, "single-group-handshake") || strings.Count(out, "x25519-share") != 0 {
+		t.Errorf("method column in empty-share mode:\n%s", out)
+	}
+	buf.Reset()
+	r.Probe.Mode = probe.MethodX25519Share
+	r.Probe.Groups[0].Method = probe.MethodHandshake
+	if err := w.Write(r); err != nil {
+		t.Fatal(err)
+	}
+	out := buf.String()
+	for _, s := range []string{"0x11EC  single-group-handshake  supported", "0x0200  x25519-share            inconclusive"} {
+		if !strings.Contains(out, s) {
+			t.Errorf("output lacks %q:\n%s", s, out)
+		}
 	}
 }
 

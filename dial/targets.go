@@ -17,7 +17,12 @@ import (
 type Target struct {
 	Host string // as written, without brackets; may be an IP literal
 	Port int
-	SNI  string // "" means send no server_name
+	// SNI is the server_name both engines send, normalized as crypto/tls
+	// does (see ParseTarget); "" means send none.
+	SNI string
+	// VerifyName is the name the certificate is verified against: the SNI,
+	// or an IP literal given as the SNI. "" means the probed address.
+	VerifyName string
 }
 
 // String returns "host:port", with brackets around an IPv6 host.
@@ -29,6 +34,13 @@ func (t Target) String() string {
 // and bare IPv6 literals are accepted. The SNI is the explicit second
 // field if present, else sniOverride if non-empty, else Host unless
 // Host is an IP literal (then "").
+//
+// The SNI is then normalized the way crypto/tls normalizes ServerName, so
+// that the raw probes and the crypto/tls handshakes put the same
+// server_name on the wire: an IP literal (optionally bracketed, with an
+// optional zone) sends no server_name, and is kept as VerifyName; a single
+// trailing dot is removed. A name that is empty or still ends in a dot
+// after that is an error.
 func ParseTarget(s string, defaultPort int, sniOverride string) (Target, error) {
 	fields := strings.Fields(s)
 	switch {
@@ -42,17 +54,46 @@ func ParseTarget(s string, defaultPort int, sniOverride string) (Target, error) 
 		return Target{}, err
 	}
 	t := Target{Host: host, Port: port}
+	var name string
 	switch {
 	case len(fields) == 2:
-		t.SNI = fields[1]
+		name = fields[1]
 	case sniOverride != "":
-		t.SNI = sniOverride
+		name = sniOverride
 	default:
 		if _, err := netip.ParseAddr(host); err != nil {
-			t.SNI = host
+			name = host
+		}
+	}
+	if name != "" {
+		if t.SNI, t.VerifyName, err = normalizeSNI(name); err != nil {
+			return Target{}, err
 		}
 	}
 	return t, nil
+}
+
+// normalizeSNI returns the server_name to send for name and the name to
+// verify the certificate against. It follows crypto/tls's hostnameInSNI:
+// an IP literal, with or without brackets or a zone, sends no server_name.
+// crypto/tls strips every trailing dot; one is removed here and more are
+// rejected, so the two engines can never disagree.
+func normalizeSNI(name string) (sni, verify string, err error) {
+	h := name
+	if len(h) > 0 && h[0] == '[' && h[len(h)-1] == ']' {
+		h = h[1 : len(h)-1]
+	}
+	if i := strings.LastIndex(h, "%"); i > 0 {
+		h = h[:i]
+	}
+	if a, err := netip.ParseAddr(h); err == nil {
+		return "", a.String(), nil
+	}
+	sni = strings.TrimSuffix(name, ".")
+	if sni == "" || strings.HasSuffix(sni, ".") {
+		return "", "", fmt.Errorf("bad server name %q", name)
+	}
+	return sni, sni, nil
 }
 
 func splitHostPort(hp string, defaultPort int) (string, int, error) {

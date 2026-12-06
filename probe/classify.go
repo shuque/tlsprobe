@@ -68,6 +68,12 @@ func Classify(g groups.Group, method Method, offered []uint16, r Reply) (Outcome
 		}
 		return Error, s + ": unexpected ServerHello"
 	case ReplyServerHello12:
+		if !r.isTLS12() {
+			if r.Version < 0x0303 {
+				return Error, s + ": TLS 1.0/1.1 ServerHello, not TLS 1.2"
+			}
+			return Error, s + fmt.Sprintf(": ServerHello legacy_version 0x%04x without supported_versions", r.Version)
+		}
 		if r.HasCurve && r.Curve == g.ID && g.IsECDHE() {
 			return SupportedTLS12, s
 		}

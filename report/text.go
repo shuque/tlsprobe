@@ -92,12 +92,20 @@ func (t *textWriter) writeProbe(b *strings.Builder, pr *probe.Result) {
 	}
 	tw := tabwriter.NewWriter(b, 0, 4, 2, ' ', 0)
 	inconclusive := false
+	// In empty-share mode every group is probed the same way, which the
+	// mode line says. Otherwise (x25519-share mode) the method varies by
+	// group, so each row shows it.
+	showMethod := pr.Mode != probe.MethodEmptyShare
 	for _, g := range pr.Groups {
 		if g.Outcome == probe.Inconclusive {
 			inconclusive = true
 		}
-		fmt.Fprintf(tw, "  %s\t0x%04X\t%s\t%s\n",
-			esc(g.Group.Name), g.Group.ID, esc(string(g.Outcome)), esc(g.Detail))
+		method := ""
+		if showMethod {
+			method = esc(string(g.Method)) + "\t"
+		}
+		fmt.Fprintf(tw, "  %s\t0x%04X\t%s%s\t%s\n",
+			esc(g.Group.Name), g.Group.ID, method, esc(string(g.Outcome)), esc(g.Detail))
 	}
 	tw.Flush()
 	if inconclusive && !t.noteDone {
@@ -111,8 +119,12 @@ func writeHandshake(b *strings.Builder, h *handshake.Result) {
 		fmt.Fprintf(b, "handshake error: %s\n", esc(h.Error))
 	}
 	if h.Version != "" || h.CipherSuite != "" || h.Group != "" {
-		fmt.Fprintf(b, "handshake: %s  %s  group=%s  hrr=%t  alpn=%s\n",
-			esc(h.Version), esc(h.CipherSuite), quoteEmpty(esc(h.Group)), h.HRR, quoteEmpty(esc(h.ALPN)))
+		hrr := "-"
+		if h.HRR != nil {
+			hrr = strconv.FormatBool(*h.HRR)
+		}
+		fmt.Fprintf(b, "handshake: %s  %s  group=%s  hrr=%s  alpn=%s\n",
+			esc(h.Version), esc(h.CipherSuite), quoteEmpty(esc(h.Group)), hrr, quoteEmpty(esc(h.ALPN)))
 	}
 	writeChain(b, "Sent chain", h.Sent)
 	writeChain(b, "Verified chain", h.Verified)

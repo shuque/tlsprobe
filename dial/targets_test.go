@@ -13,16 +13,28 @@ func TestParseTarget(t *testing.T) {
 		in, sni string
 		want    Target
 	}{
-		{"example.com", "", Target{"example.com", 443, "example.com"}},
-		{"example.com:8443", "", Target{"example.com", 8443, "example.com"}},
-		{"example.com other.example.net", "", Target{"example.com", 443, "other.example.net"}},
-		{"192.0.2.1", "", Target{"192.0.2.1", 443, ""}},
-		{"[2001:db8::1]:25", "", Target{"2001:db8::1", 25, ""}},
-		{"2001:db8::1", "", Target{"2001:db8::1", 443, ""}},
-		{"[2001:db8::1]", "", Target{"2001:db8::1", 443, ""}},
-		{"192.0.2.1", "example.com", Target{"192.0.2.1", 443, "example.com"}},
-		{"example.com:443 a.example", "b.example", Target{"example.com", 443, "a.example"}},
-		{"example.com", "b.example", Target{"example.com", 443, "b.example"}},
+		{"example.com", "", Target{"example.com", 443, "example.com", "example.com"}},
+		{"example.com:8443", "", Target{"example.com", 8443, "example.com", "example.com"}},
+		{"example.com other.example.net", "", Target{"example.com", 443, "other.example.net", "other.example.net"}},
+		{"192.0.2.1", "", Target{"192.0.2.1", 443, "", ""}},
+		{"[2001:db8::1]:25", "", Target{"2001:db8::1", 25, "", ""}},
+		{"2001:db8::1", "", Target{"2001:db8::1", 443, "", ""}},
+		{"[2001:db8::1]", "", Target{"2001:db8::1", 443, "", ""}},
+		{"192.0.2.1", "example.com", Target{"192.0.2.1", 443, "example.com", "example.com"}},
+		{"example.com:443 a.example", "b.example", Target{"example.com", 443, "a.example", "a.example"}},
+		{"example.com", "b.example", Target{"example.com", 443, "b.example", "b.example"}},
+		// SNI normalization, as crypto/tls does it: one trailing dot is
+		// removed; an IP literal sends no server_name but is verified.
+		{"mx.example.com.", "", Target{"mx.example.com.", 443, "mx.example.com", "mx.example.com"}},
+		{"mx.example.com.:25", "", Target{"mx.example.com.", 25, "mx.example.com", "mx.example.com"}},
+		{"example.com sni.example.net.", "", Target{"example.com", 443, "sni.example.net", "sni.example.net"}},
+		{"example.com", "front.example.net.", Target{"example.com", 443, "front.example.net", "front.example.net"}},
+		{"example.com 192.0.2.7", "", Target{"example.com", 443, "", "192.0.2.7"}},
+		{"example.com [2001:db8::7]", "", Target{"example.com", 443, "", "2001:db8::7"}},
+		{"example.com 2001:db8::7", "", Target{"example.com", 443, "", "2001:db8::7"}},
+		{"example.com fe80::1%eth0", "", Target{"example.com", 443, "", "fe80::1"}},
+		{"example.com", "192.0.2.8", Target{"example.com", 443, "", "192.0.2.8"}},
+		{"192.0.2.1", "192.0.2.8", Target{"192.0.2.1", 443, "", "192.0.2.8"}},
 	}
 	for _, c := range cases {
 		got, err := ParseTarget(c.in, 443, c.sni)
@@ -34,18 +46,22 @@ func TestParseTarget(t *testing.T) {
 			t.Errorf("ParseTarget(%q, sni %q) = %+v, want %+v", c.in, c.sni, got, c.want)
 		}
 	}
-	for _, in := range []string{"example.com:0", "example.com:99999", "example.com:x", ":443", "a b c", "", "  "} {
+	for _, in := range []string{"example.com:0", "example.com:99999", "example.com:x", ":443", "a b c", "", "  ",
+		"example.com..", "example.com .", "example.com a.example.."} {
 		if got, err := ParseTarget(in, 443, ""); err == nil {
 			t.Errorf("ParseTarget(%q) = %+v, want error", in, got)
 		}
 	}
+	if got, err := ParseTarget("example.com", 443, "."); err == nil {
+		t.Errorf("ParseTarget with -sni \".\" = %+v, want error", got)
+	}
 }
 
 func TestTargetString(t *testing.T) {
-	if got := (Target{"example.com", 443, ""}).String(); got != "example.com:443" {
+	if got := (Target{Host: "example.com", Port: 443}).String(); got != "example.com:443" {
 		t.Errorf("got %q", got)
 	}
-	if got := (Target{"2001:db8::1", 25, ""}).String(); got != "[2001:db8::1]:25" {
+	if got := (Target{Host: "2001:db8::1", Port: 25}).String(); got != "[2001:db8::1]:25" {
 		t.Errorf("got %q", got)
 	}
 }
@@ -57,8 +73,23 @@ func TestReadTargetsMessyFile(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := []Target{
-		{"example.com", 443, "sni.example"},
-		{"example.net", 443, "example.net"},
+		{"example.com", 443, "sni.example", "sni.example"},
+		{"example.net", 443, "example.net", "example.net"},
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("got %+v, want %+v", got, want)
+	}
+}
+
+func TestReadTargetsNormalizesSNI(t *testing.T) {
+	in := "mx.example.com.:25\nexample.com 192.0.2.7\n"
+	got, err := ReadTargets(strings.NewReader(in), 443, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []Target{
+		{"mx.example.com.", 25, "mx.example.com", "mx.example.com"},
+		{"example.com", 443, "", "192.0.2.7"},
 	}
 	if !reflect.DeepEqual(got, want) {
 		t.Errorf("got %+v, want %+v", got, want)
