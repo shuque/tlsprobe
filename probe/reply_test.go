@@ -311,3 +311,50 @@ func TestAlertName(t *testing.T) {
 		}
 	}
 }
+
+func alertRec(level, desc byte) []byte { return []byte{21, 3, 3, 0, 2, level, desc} }
+
+func TestReplyWarningAlerts(t *testing.T) {
+	warn := alertRec(1, 112)
+	r := ReadReply(bytes.NewReader(append(append([]byte{}, warn...), load(t, "sh12_p256")...)))
+	checkSH12(t, r)
+	if len(r.Warnings) != 1 || r.Warnings[0] != 112 || !strings.Contains(r.Summary(), "warnings=unrecognized_name(112)") {
+		t.Errorf("warnings %v, summary %q", r.Warnings, r.Summary())
+	}
+
+	r = ReadReply(bytes.NewReader(append(append([]byte{}, warn...), load(t, "hrr_x25519mlkem768")...)))
+	if r.Kind != ReplyHRR || r.Group != 4588 {
+		t.Errorf("hrr after warning: %+v", r)
+	}
+
+	r = ReadReply(bytes.NewReader(append(append([]byte{}, warn...), alertRec(1, 100)...)))
+	if r.Kind != ReplyError || len(r.Warnings) != 2 || !strings.Contains(r.Summary(), "warnings=unrecognized_name(112),alert(100)") {
+		t.Errorf("warnings then EOF: %+v (%s)", r, r.Summary())
+	}
+
+	r = ReadReply(bytes.NewReader(alertRec(1, 0)))
+	if r.Kind != ReplyAlert || r.AlertLevel != 1 || r.AlertDesc != 0 || len(r.Warnings) != 0 {
+		t.Errorf("close_notify warning: %+v", r)
+	}
+	r = ReadReply(bytes.NewReader(alertRec(1, 90)))
+	if r.Kind != ReplyAlert || r.AlertDesc != 90 {
+		t.Errorf("user_canceled warning: %+v", r)
+	}
+	r = ReadReply(bytes.NewReader(append(append([]byte{}, warn...), alertRec(2, 40)...)))
+	if r.Kind != ReplyAlert || r.AlertDesc != 40 || len(r.Warnings) != 1 {
+		t.Errorf("fatal after warning: %+v", r)
+	}
+	if r := ReadReply(bytes.NewReader([]byte{21, 3, 3, 0, 3, 1, 112, 0})); r.Kind != ReplyError {
+		t.Errorf("3-byte alert: %+v", r)
+	}
+}
+
+func TestReplyZeroValue(t *testing.T) {
+	var r Reply
+	if r.Kind != ReplyError {
+		t.Fatalf("zero Kind = %v", r.Kind)
+	}
+	if s := r.Summary(); !strings.Contains(s, "error") {
+		t.Errorf("summary %q", s)
+	}
+}

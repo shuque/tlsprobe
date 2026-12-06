@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"strings"
 
 	"github.com/shuque/tlsprobe/groups"
 )
@@ -14,11 +15,11 @@ import (
 type ReplyKind int
 
 const (
-	ReplyHRR ReplyKind = iota
+	ReplyError ReplyKind = iota // the zero value, so an unset Reply never reads as a success
+	ReplyHRR
 	ReplyServerHello13
 	ReplyServerHello12
 	ReplyAlert
-	ReplyError
 )
 
 func (k ReplyKind) String() string {
@@ -46,7 +47,8 @@ type Reply struct {
 	Downgrade   bool // SH12 random ends in 44 4F 57 4E 47 52 44 01
 	AlertLevel  uint8
 	AlertDesc   uint8
-	Err         error // set iff Kind == ReplyError
+	Err         error   // set iff Kind == ReplyError
+	Warnings    []uint8 // descriptions of warning alerts skipped before the verdict, in order
 }
 
 const (
@@ -91,6 +93,13 @@ func plausibleHeader(h []byte) bool {
 // or an alert), and parses them. Anything malformed or ambiguous is
 // ReplyError. It never reads past the record holding the verdict.
 func ReadReply(r io.Reader) Reply {
+	var warnings []uint8
+	rep := readReply(r, &warnings)
+	rep.Warnings = warnings
+	return rep
+}
+
+func readReply(r io.Reader, warnings *[]uint8) Reply {
 	var (
 		hs    []byte // unconsumed handshake bytes
 		total int    // record payload bytes read
@@ -125,10 +134,18 @@ func ReadReply(r io.Reader) Reply {
 		}
 		switch typ {
 		case 21:
-			if length < 2 {
+			if length != 2 {
 				return errReply("alert record of %d bytes", length)
 			}
-			return Reply{Kind: ReplyAlert, AlertLevel: body[0], AlertDesc: body[1]}
+			level, desc := body[0], body[1]
+			// A warning alert doesn't end a TLS 1.2 handshake (for example
+			// unrecognized_name before the ServerHello), so keep reading.
+			// close_notify and user_canceled do end the exchange.
+			if level == 1 && desc != 0 && desc != 90 {
+				*warnings = append(*warnings, desc)
+				continue
+			}
+			return Reply{Kind: ReplyAlert, AlertLevel: level, AlertDesc: desc}
 		case 22:
 			hs = append(hs, body...)
 		default:
@@ -307,6 +324,18 @@ func parseServerHello(msg []byte) (Reply, bool) {
 
 // Summary is a one-line raw observation.
 func (r Reply) Summary() string {
+	s := r.summary()
+	if len(r.Warnings) > 0 {
+		names := make([]string, len(r.Warnings))
+		for i, d := range r.Warnings {
+			names[i] = fmt.Sprintf("%s(%d)", AlertName(d), d)
+		}
+		s += " warnings=" + strings.Join(names, ",")
+	}
+	return s
+}
+
+func (r Reply) summary() string {
 	switch r.Kind {
 	case ReplyHRR:
 		return "hrr group=" + groups.Name(r.Group)
@@ -333,6 +362,9 @@ func (r Reply) Summary() string {
 			level = "fatal"
 		}
 		return fmt.Sprintf("alert %s %s(%d)", level, AlertName(r.AlertDesc), r.AlertDesc)
+	}
+	if r.Err == nil {
+		return "error (no reply)"
 	}
 	var ne net.Error
 	if errors.As(r.Err, &ne) && ne.Timeout() {
