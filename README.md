@@ -257,6 +257,20 @@ with no subject alternative names, as is usual for CA certificates, has no `san`
 default because some certificates, such as shared CDN and hosting certificates, list dozens or
 hundreds of names. It needs `-json`, and can't be combined with `-nochain`.
 
+## Scripts
+
+`scripts/` holds wrappers that run tlsprobe and summarize its JSON output. They need `jq`, and
+find tlsprobe on `PATH` unless `TLSPROBE` names the binary. Each script's header comment
+describes its usage and output in full.
+
+- `p256-certscan.sh` reports, per address, whether the certificate chain holds an ECDSA P-256
+  key, as tab-separated lines with the chain positions and subjects of those certificates. It
+  examines the verified chain, or, when verification fails, the chain the server sent, and says
+  which. A sent chain usually lacks the root, so a "no" there is not conclusive. It takes
+  tlsprobe's flags and targets:
+
+      scripts/p256-certscan.sh -f targets.txt > p256.tsv
+
 ## Testing
 
     go test ./...
