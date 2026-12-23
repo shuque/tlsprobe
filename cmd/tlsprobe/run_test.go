@@ -84,6 +84,9 @@ func TestUsageErrors(t *testing.T) {
 		{"-bogusflag", "x"},
 		{"-f", "/nonexistent"},
 		{"host:notaport"},
+		{"-san", "x"},
+		{"-san", "-csv", "x"},
+		{"-san", "-json", "-nochain", "x"},
 	}
 	for _, args := range cases {
 		code, out, errs := runArgs(t, args...)
@@ -165,6 +168,48 @@ func TestEndToEndJSON(t *testing.T) {
 	}
 	if ts, _ := rec["time"].(string); !strings.HasSuffix(ts, "Z") {
 		t.Errorf("time %q is not UTC", ts)
+	}
+}
+
+func TestEndToEndSAN(t *testing.T) {
+	ca := testserver.NewCA(t)
+	addr := testserver.StartTLS(t, hybridConfig(t, ca))
+	chainSAN := func(rec map[string]any, chain string) []any {
+		hs, _ := rec["handshake"].(map[string]any)
+		cl, _ := hs[chain].([]any)
+		var out []any
+		for _, c := range cl {
+			out = append(out, c.(map[string]any)["san"])
+		}
+		return out
+	}
+	args := []string{"-json", "-cafile", ca.WritePEM(t), "-groups", "x25519", "-timeout", "3", addr.String()}
+
+	code, out, errs := runArgs(t, args...)
+	if code != 0 {
+		t.Fatalf("exit %d, stderr %q", code, errs)
+	}
+	if strings.Contains(out, `"san"`) {
+		t.Errorf("san without -san: %s", out)
+	}
+
+	code, out, errs = runArgs(t, append([]string{"-san"}, args...)...)
+	if code != 0 {
+		t.Fatalf("exit %d, stderr %q", code, errs)
+	}
+	rec := jsonLines(t, out)[0]
+	for _, chain := range []string{"sent_chain", "verified_chain"} {
+		sans := chainSAN(rec, chain)
+		if len(sans) == 0 {
+			t.Fatalf("%s: empty", chain)
+		}
+		leaf, _ := sans[0].(map[string]any)
+		if ip, _ := leaf["ip"].([]any); len(ip) != 1 || ip[0] != "127.0.0.1" || leaf["dns"] != nil {
+			t.Errorf("%s leaf san = %v", chain, sans[0])
+		}
+	}
+	if v := chainSAN(rec, "verified_chain"); v[len(v)-1] != nil {
+		t.Errorf("root has a san: %v", v[len(v)-1])
 	}
 }
 

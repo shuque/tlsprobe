@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -55,6 +56,34 @@ func TestRunVerified(t *testing.T) {
 	}
 	if r.VerifyError != "" || r.VerifyName != "www.example.com" {
 		t.Errorf("verify error %q name %q", r.VerifyError, r.VerifyName)
+	}
+}
+
+func TestRunSAN(t *testing.T) {
+	ca := testserver.NewCA(t)
+	srv := &tls.Config{Certificates: []tls.Certificate{ca.Leaf(t, "ecdsa-p256", "www.example.com", "example.com", "192.0.2.1")}}
+	cfg := Config{SNI: "www.example.com", VerifyName: "www.example.com", Roots: ca.Pool()}
+
+	r := run(t, srv, cfg)
+	for _, c := range append(r.Sent, r.Verified...) {
+		if c.SAN != nil {
+			t.Errorf("SAN recorded without Config.SAN: %+v", c)
+		}
+	}
+
+	cfg.SAN = true
+	r = run(t, srv, cfg)
+	if len(r.Sent) == 0 || len(r.Verified) < 2 {
+		t.Fatalf("sent %d verified %d (%s)", len(r.Sent), len(r.Verified), r.VerifyError)
+	}
+	want := SAN{DNS: []string{"www.example.com", "example.com"}, IP: []string{"192.0.2.1"}}
+	for _, c := range []CertInfo{r.Sent[0], r.Verified[0]} {
+		if c.SAN == nil || !reflect.DeepEqual(*c.SAN, want) {
+			t.Errorf("leaf SAN %+v, want %+v", c.SAN, want)
+		}
+	}
+	if root := r.Verified[len(r.Verified)-1]; root.SAN != nil {
+		t.Errorf("root SAN %+v, want none", root.SAN)
 	}
 }
 

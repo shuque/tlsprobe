@@ -25,6 +25,7 @@ type options struct {
 	startTLS string
 	groups   []groups.Group
 	noChain  bool
+	san      bool
 	roots    *x509.CertPool // nil -> system roots
 	format   string         // "text", "json" or "csv"
 	workers  int
@@ -94,6 +95,7 @@ func parseArgs(args []string, stdout, stderr io.Writer) (*options, int) {
 		only6    = fs.Bool("6", false, "use IPv6 addresses only")
 		glist    = fs.String("groups", "", "comma-separated `list` of groups to probe: names, codepoints, or pq, hybrid, classical (default: the whole table)")
 		noChain  = fs.Bool("nochain", false, "skip the full handshake and chain description")
+		san      = fs.Bool("san", false, "include each certificate's subject alternative names (needs -json)")
 		cafile   = fs.String("cafile", "", "PEM `file` of CA certificates to verify against (default: system roots)")
 		asJSON   = fs.Bool("json", false, "write JSON Lines")
 		asCSV    = fs.Bool("csv", false, "write CSV")
@@ -119,6 +121,10 @@ func parseArgs(args []string, stdout, stderr io.Writer) (*options, int) {
 	switch {
 	case *asJSON && *asCSV:
 		return usage("-json and -csv are mutually exclusive")
+	case *san && !*asJSON:
+		return usage("-san needs -json")
+	case *san && *noChain:
+		return usage("-san and -nochain are mutually exclusive")
 	case *only4 && *only6:
 		return usage("-4 and -6 are mutually exclusive")
 	case *startTLS != "" && *startTLS != "smtp":
@@ -134,6 +140,7 @@ func parseArgs(args []string, stdout, stderr io.Writer) (*options, int) {
 	opt := &options{
 		startTLS: *startTLS,
 		noChain:  *noChain,
+		san:      *san,
 		format:   "text",
 		workers:  *conc,
 		timeout:  time.Duration(*timeout) * time.Second,
@@ -375,6 +382,7 @@ func probeOne(ctx context.Context, opt *options, t dial.Target, a netip.Addr) re
 		}
 		hr := handshake.Run(ctx, handshake.Config{
 			Dial: d.Dial, SNI: t.SNI, VerifyName: verifyName, ALPN: alpn, Roots: opt.roots,
+			SAN: opt.san,
 		})
 		r.Handshake = &hr
 	}

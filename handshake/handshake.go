@@ -33,6 +33,7 @@ type Config struct {
 	VerifyName string // SNI, or the IP literal when SNI is ""
 	ALPN       []string
 	Roots      *x509.CertPool // nil -> system roots
+	SAN        bool           // also record each certificate's subject alternative names
 }
 
 // Run dials, handshakes with InsecureSkipVerify (so the chain is seen
@@ -70,7 +71,7 @@ func Run(ctx context.Context, cfg Config) Result {
 	res.ALPN = cs.NegotiatedProtocol
 
 	for _, c := range cs.PeerCertificates {
-		res.Sent = append(res.Sent, Describe(c))
+		res.Sent = append(res.Sent, cfg.describe(c))
 	}
 	res.VerifyName = cfg.VerifyName
 	if len(cs.PeerCertificates) == 0 {
@@ -91,7 +92,15 @@ func Run(ctx context.Context, cfg Config) Result {
 		return res
 	}
 	for _, c := range chains[0] {
-		res.Verified = append(res.Verified, Describe(c))
+		res.Verified = append(res.Verified, cfg.describe(c))
 	}
 	return res
+}
+
+func (cfg Config) describe(c *x509.Certificate) CertInfo {
+	d := Describe(c)
+	if cfg.SAN {
+		d.SAN = SANOf(c)
+	}
+	return d
 }

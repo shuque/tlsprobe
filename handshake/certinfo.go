@@ -21,6 +21,31 @@ type CertInfo struct {
 	SigAlg    string    `json:"sig_alg"` // SigAlgString
 	NotBefore time.Time `json:"not_before"`
 	NotAfter  time.Time `json:"not_after"`
+	SAN       *SAN      `json:"san,omitempty"` // only with Config.SAN, and only if the certificate has one
+}
+
+// SAN is a certificate's subject alternative names, by type, in the order
+// the certificate lists them. Only the types crypto/x509 parses are kept.
+type SAN struct {
+	DNS   []string `json:"dns,omitempty"`
+	IP    []string `json:"ip,omitempty"`
+	Email []string `json:"email,omitempty"`
+	URI   []string `json:"uri,omitempty"`
+}
+
+// SANOf returns c's subject alternative names, or nil if it has none.
+func SANOf(c *x509.Certificate) *SAN {
+	s := SAN{DNS: c.DNSNames, Email: c.EmailAddresses}
+	for _, ip := range c.IPAddresses {
+		s.IP = append(s.IP, ip.String())
+	}
+	for _, u := range c.URIs {
+		s.URI = append(s.URI, u.String())
+	}
+	if len(s.DNS)+len(s.IP)+len(s.Email)+len(s.URI) == 0 {
+		return nil
+	}
+	return &s
 }
 
 // Describe summarizes c.

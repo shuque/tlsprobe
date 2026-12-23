@@ -52,6 +52,7 @@ At least one target is required, from the arguments, `-f`, or both.
 | `-4`, `-6` | | use only IPv4 or only IPv6 addresses (not both) |
 | `-groups list` | the whole table | groups to probe: comma-separated names, codepoints or shorthands (see [Groups](#groups)) |
 | `-nochain` | | skip the full handshake and chain description |
+| `-san` | | with `-json`, include each certificate's subject alternative names |
 | `-cafile file` | system roots | PEM file of CA certificates to verify against |
 | `-json`, `-csv` | text | write JSON Lines or CSV (not both) |
 | `-c n` | 4 | number of concurrent workers |
@@ -102,6 +103,10 @@ where `targets.txt` looks like:
     example.net:8443
     192.0.2.10 www.example.com
     [2001:db8::10]:443 www.example.com
+
+Include the certificates' subject alternative names in JSON output:
+
+    tlsprobe -json -san example.com
 
 Skip the full handshake and verify against a private CA:
 
@@ -241,6 +246,16 @@ otherwise the chain as the server sent it, which usually lacks the root. JSON ha
 `sent_chain` and `verified_chain`, and `verify_name` is the name the chain was checked against.
 Dial and STARTTLS failures read `dial: ...` in both engines; a STARTTLS failure quotes the
 server's last reply line.
+
+**Subject alternative names.** With `-san`, each certificate in both chains also has a `san` object holding its subject
+alternative names by type, in certificate order, each type present only if used:
+
+    "san": {"dns": ["example.com", "www.example.com"], "ip": ["192.0.2.10"]}
+
+The types are `dns`, `ip`, `email` and `uri`; rarer name types are not reported. A certificate
+with no subject alternative names, as is usual for CA certificates, has no `san`. `-san` is off by
+default because some certificates, such as shared CDN and hosting certificates, list dozens or
+hundreds of names. It needs `-json`, and can't be combined with `-nochain`.
 
 ## Testing
 

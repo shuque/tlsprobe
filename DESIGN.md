@@ -94,7 +94,9 @@ the other groups Go supports. It records:
 
 - the TLS version, cipher suite, negotiated group, and whether an HRR occurred
 - for each certificate the server sends: subject, issuer, key algorithm and size or curve,
-  signature algorithm, and validity dates
+  signature algorithm, and validity dates; and, with `-san` (JSON only), its subject alternative
+  names by type (DNS, IP, email, URI). These are optional because shared CDN and hosting
+  certificates can list hundreds of names.
 - the verified chain up to the root, using the system trust store or a given CA file, so that the
   root's key algorithm is known even though servers don't usually send the root
 - keys whose algorithm Go's `crypto/x509` doesn't recognize (ML-DSA, SLH-DSA, composite
@@ -148,6 +150,7 @@ tlsprobe [options] host[:port] ...
                    classical); default: the table above
   -noenum          skip the preference-order probe
   -nochain         skip the full handshake
+  -san             include certificates' subject alternative names (JSON only)
   -cafile file     trust anchors for chain verification
   -json / -csv     machine-readable output (default: human-readable)
   -c n             concurrency for multiple targets

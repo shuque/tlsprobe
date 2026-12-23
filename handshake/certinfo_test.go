@@ -4,6 +4,9 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/asn1"
+	"net"
+	"net/url"
+	"reflect"
 	"testing"
 
 	"github.com/shuque/tlsprobe/internal/testserver"
@@ -67,5 +70,27 @@ func TestSigAlgString(t *testing.T) {
 	c.RawSignatureAlgorithm = raw
 	if got := SigAlgString(c); got != "1.3.9999.3" {
 		t.Errorf("SigAlgString = %q, want 1.3.9999.3", got)
+	}
+}
+
+func TestSANOf(t *testing.T) {
+	if s := SANOf(&x509.Certificate{}); s != nil {
+		t.Errorf("no SAN: got %+v, want nil", s)
+	}
+	u, _ := url.Parse("spiffe://example.com/svc")
+	c := &x509.Certificate{
+		DNSNames:       []string{"example.com"},
+		IPAddresses:    []net.IP{net.ParseIP("2001:db8::1"), net.ParseIP("192.0.2.1")},
+		EmailAddresses: []string{"admin@example.com"},
+		URIs:           []*url.URL{u},
+	}
+	want := SAN{
+		DNS:   []string{"example.com"},
+		IP:    []string{"2001:db8::1", "192.0.2.1"},
+		Email: []string{"admin@example.com"},
+		URI:   []string{"spiffe://example.com/svc"},
+	}
+	if s := SANOf(c); s == nil || !reflect.DeepEqual(*s, want) {
+		t.Errorf("got %+v, want %+v", s, want)
 	}
 }
