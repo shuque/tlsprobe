@@ -4,10 +4,15 @@
 # their certificate chain (leaf, intermediates or root).
 #
 # Usage:
-#   p256-certscan.sh [tlsprobe flags] target ...
-#   p256-certscan.sh [tlsprobe flags] -f targets.txt
+#   p256-certscan.sh [-p256only] [tlsprobe flags] target ...
+#   p256-certscan.sh [-p256only] [tlsprobe flags] -f targets.txt
 #
-# Any tlsprobe flags and targets can be given. The script adds
+#   -p256only  print only the lines with p256 "yes" (after the header),
+#              whether the chain was verified or sent
+#
+# -p256only is the script's own option; it may appear anywhere in the
+# arguments, and everything else goes to tlsprobe. Any tlsprobe flags and
+# targets can be given. The script adds
 # "-json -groups x25519" before them, because it needs only the
 # certificate chain and the group probes can't be turned off: probing just
 # one group keeps them to a minimum. A later -groups overrides this.
@@ -51,10 +56,21 @@
 # To count Ed25519 keys as well, set KEYS='^(ECDSA-P256|Ed25519)$'.
 #
 # Filtering examples (fields: 4 chain, 5 p256):
-#   every P-256 finding:            awk -F'\t' '$5 == "yes"'
-#   conclusive ones only:           awk -F'\t' '$4 == "verified" && $5 == "yes"'
+#   every P-256 finding (as -p256only):  awk -F'\t' '$5 == "yes"'
+#   verified ones only:                  awk -F'\t' '$4 == "verified" && $5 == "yes"'
 
 KEYS=${KEYS:-'^ECDSA-P256$'}
+
+# Take out the script's own option; pass the rest to tlsprobe in order.
+only=false
+for arg do
+	shift
+	case $arg in
+	-p256only | --p256only) only=true ;;
+	*) set -- "$@" "$arg" ;;
+	esac
+done
+
 TLSPROBE=${TLSPROBE:-tlsprobe}
 
 command -v jq >/dev/null 2>&1 || { echo "p256-certscan.sh: jq not found" >&2; exit 2; }
@@ -66,7 +82,7 @@ printf 'target\tport\taddress\tchain\tp256\tp256_depths\tp256_subjects\tdetail\n
 
 # POSIX sh has no pipefail, so tlsprobe's exit status goes through a file.
 { "$TLSPROBE" -json -groups x25519 "$@"; echo $? >"$status"; } |
-jq -r --arg keys "$KEYS" '
+jq -r --arg keys "$KEYS" --argjson only "$only" '
   .handshake as $h
   | (if .error then ["none", [], .error]
      elif $h == null then ["none", [], "no handshake"]
@@ -75,6 +91,7 @@ jq -r --arg keys "$KEYS" '
      else ["sent", ($h.sent_chain // []), ($h.verify_error // "")] end)
     as [$chain, $certs, $detail]
   | [$certs | to_entries[] | select(.value.key | test($keys))] as $hits
+  | select(($only | not) or ($hits | length) > 0)
   | [.target, .port, (.address // ""), $chain,
      (if $chain == "none" then "-" elif ($hits | length) > 0 then "yes" else "no" end),
      ($hits | map(.key | tostring) | join(",")),

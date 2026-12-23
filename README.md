@@ -267,9 +267,11 @@ describes its usage and output in full.
   key, as tab-separated lines with the chain positions and subjects of those certificates. It
   examines the verified chain, or, when verification fails, the chain the server sent, and says
   which. A sent chain usually lacks the root, so a "no" there is not conclusive. It takes
-  tlsprobe's flags and targets:
+  tlsprobe's flags and targets, plus its own `-p256only`, which prints only the addresses where
+  a P-256 key was found:
 
       scripts/p256-certscan.sh -f targets.txt > p256.tsv
+      scripts/p256-certscan.sh -p256only -f targets.txt
 
 ## Testing
 
